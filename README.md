@@ -6,3 +6,8 @@ A personal, non-commercial Teamfight Tactics (TFT) post-game analytics and meta 
 • F8：一键显示 / 隐藏悬浮窗
 • F9：切换鼠标穿透 / 解锁拖动与点击面板
 • F10：一键归位重置窗口位置
+- 2026/12/15更新
+- 深度内存瘦身：图标按需懒加载 + 主动回收物理内存，后台运行极低占用
+- 补全全部英雄头像（修复娑娜、史密奇等头像缺失问题）
+- 新增顶部【中 / EN】一键实时切换语言
+- 定制专属黑金软件图标，解压后直接双击 TFT_Helper.exe 即可使用
