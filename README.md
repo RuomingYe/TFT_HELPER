@@ -1,1 +1,2 @@
 # TFT_HELPER
+A personal, non-commercial Teamfight Tactics (TFT) post-game analytics and meta statistics dashboard built for a small group of friends. It aggregates public high-elo match histories to study champion itemization, trait synergies, and augment win rates. The tool strictly uses official Riot APIs and public static assets, does not read game memory, and provides zero in-game automation or unfair competitive advantages.
