@@ -1,0 +1,6 @@
+data/ 
+icons/ 
+dist/ 
+build/ 
+__pycache__/ 
+*.spec
