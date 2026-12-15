@@ -621,7 +621,10 @@ def _build_augment_core_template(img: np.ndarray) -> np.ndarray:
     y1, y2 = int(round(h * 0.18)), int(round(h * 0.82))
     x1, x2 = int(round(w * 0.18)), int(round(w * 0.82))
     core = bgr[y1:y2, x1:x2]
-    return core if core.size > 0 else bgr
+    if core.size == 0:
+        core = bgr
+    gray = cv2.cvtColor(core, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +661,7 @@ class ItemDetection:
 class VisionEngine:
     """TFT 纯本地视觉引擎（Win32 客户区吸附 + mss 截屏 + 双模式 OpenCV 多尺度模板匹配）。"""
 
-    COARSE_AUG_ICON_PX = 24
+    COARSE_AUG_ICON_PX = 32
     COARSE_UNIT_ICON_PX = 20
 
     def __init__(
@@ -696,17 +699,8 @@ class VisionEngine:
         self.active_units_meta = self.meta_data.get("champions", {}).get("active_units", {})
         self.traits_meta = self.meta_data.get("traits", {})
 
-        self._item_templates.clear()
-        self._load_item_templates()
-
         self._augment_templates.clear()
         self._load_augment_templates()
-
-        self._unit_templates.clear()
-        self._load_unit_templates()
-
-        self._trait_templates.clear()
-        self._load_trait_templates()
 
     @staticmethod
     def _load_meta_stats(path: Path) -> dict[str, Any]:
@@ -878,6 +872,10 @@ class VisionEngine:
         tmpl_bgr: np.ndarray,
     ) -> tuple[float, tuple[int, int]]:
         """执行高速 TM_CCOEFF_NORMED 匹配。"""
+        if crop_bgr.ndim == 3:
+            crop_bgr = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        if tmpl_bgr.ndim == 3:
+            tmpl_bgr = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
         res = cv2.matchTemplate(crop_bgr, tmpl_bgr, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         return float(max_val), (int(max_loc[0]), int(max_loc[1]))

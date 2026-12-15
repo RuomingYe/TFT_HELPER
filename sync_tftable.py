@@ -31,7 +31,7 @@ import sys
 from typing import Any, Callable
 from urllib.parse import urljoin
 
-from PIL import Image
+from PIL import Image, ImageStat
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -102,15 +102,6 @@ def clean_text(text: Any) -> str:
     return " ".join(cleaned.split()).strip()
 
 
-def parse_team_planner_code(raw_code: Any) -> str:
-    """将 CommunityDragon teamPlannerCode 整数转换为固定 3 位小写十六进制。"""
-    try:
-        code = int(raw_code)
-    except (TypeError, ValueError):
-        return "000"
-    return f"{max(0, code):03x}"
-
-
 def normalize_token(raw_id: str) -> str:
     """将 DA_InfinityEdge / TFT_Item_InfinityEdge / DA_Sona19 / 英文名归一化以便跨源对齐。"""
     s = raw_id.strip()
@@ -135,6 +126,16 @@ def resolve_cdragon_icon_url(icon_path: str | None, patch: str = "pbe") -> str:
     if not rel.endswith(".png"):
         rel += ".png"
     return f"{CDRAGON_BASE}/{patch}/game/{rel}"
+
+
+def resolve_cdragon_icon_urls(champion: dict[str, Any], patch: str = "pbe") -> list[str]:
+    """按 squareIcon / tileIcon / icon 顺序生成全部可用头像 URL。"""
+    urls: list[str] = []
+    for field_name in ("squareIcon", "tileIcon", "icon"):
+        url = resolve_cdragon_icon_url(champion.get(field_name), patch)
+        if url and url not in urls:
+            urls.append(url)
+    return urls
 
 
 # ---------------------------------------------------------------------------
@@ -512,8 +513,8 @@ def build_cdragon_lookups(
                 "name_en": name_en,
                 "cost": ch.get("cost"),
                 "traits_cn": [],
-                "icon_url": "",
-                "team_planner_code": parse_team_planner_code(ch.get("teamPlannerCode")),
+                "icon_url": resolve_cdragon_icon_url(ch.get("tileIcon") or ch.get("icon"), patch),
+                "fallback_urls": resolve_cdragon_icon_urls(ch, patch),
             }
             champ_by_norm[normalize_token(api)] = rec
             champ_by_norm[normalize_token(name_en)] = rec
@@ -541,8 +542,10 @@ def build_cdragon_lookups(
             "name_en": name_en,
             "cost": cost,
             "traits_cn": [trait_zh_map.get(str(t), clean_text(t)) for t in raw_traits],
-            "icon_url": resolve_cdragon_icon_url(ch.get("tileIcon") or ch.get("icon"), patch),
-            "team_planner_code": parse_team_planner_code(ch.get("teamPlannerCode")),
+            "icon_url": (
+                resolve_cdragon_icon_url(ch.get("tileIcon") or ch.get("icon"), patch)
+            ),
+            "fallback_urls": resolve_cdragon_icon_urls(ch, patch),
         }
         champions_by_api[api] = record
         champ_name_to_api[name_zh] = api
@@ -1208,6 +1211,7 @@ def enrich_champions_with_tf_units(
                 icon_url = f"{TFTABLE_BASE}/{set_key}/avatar-webp/{uid}.webp"
 
             if isinstance(cost, int) and 1 <= cost <= 7 and (raw_traits or cost <= 5):
+                cd_fallback_urls = list(cd_hit.get("fallback_urls") or []) if cd_hit else []
                 active_units[uid] = {
                     "id": uid,
                     "apiName": tf_to_api[uid],
@@ -1216,10 +1220,8 @@ def enrich_champions_with_tf_units(
                     "cost": cost,
                     "traits": raw_traits,
                     "icon_url": icon_url,
+                    "fallback_urls": cd_fallback_urls,
                     "local_icon": f"icons/units/{uid}.png",
-                    "team_planner_code": cd_hit.get("team_planner_code", "000")
-                    if cd_hit
-                    else "000",
                 }
 
     return (
@@ -1228,9 +1230,53 @@ def enrich_champions_with_tf_units(
             "tf_id_to_api": tf_to_api,
             "by_api": by_api,
             "active_units": active_units,
+            "champ_by_norm": cdragon["champ_by_norm"],
         },
         active_units,
     )
+
+
+def ensure_active_units_from_compositions(
+    champions_section: dict[str, Any],
+    compositions: list[dict[str, Any]],
+) -> None:
+    """补齐阵容引用英雄，确保每个活跃 TFTable ID 都有头像下载条目。"""
+    active_units = champions_section.get("active_units", {})
+    by_api = champions_section.get("by_api", {})
+    tf_id_to_api = champions_section.get("tf_id_to_api", {})
+    champ_by_norm = champions_section.get("champ_by_norm", {})
+    norm_api_map = {
+        normalize_token(api): info
+        for api, info in by_api.items()
+        if isinstance(info, dict)
+    }
+    for comp in compositions:
+        for uid in comp.get("units") or []:
+            uid = str(uid)
+            if uid in active_units:
+                continue
+            api = tf_id_to_api.get(uid)
+            info = by_api.get(api or "", {})
+            if not info:
+                info = norm_api_map.get(normalize_token(uid), {})
+            if not info:
+                info = champ_by_norm.get(normalize_token(uid), {})
+            if info:
+                api = api or str(info.get("apiName") or uid)
+                by_api.setdefault(api, info)
+            api = api or str(info.get("apiName") or uid)
+            active_units[uid] = {
+                "id": uid,
+                "apiName": api,
+                "name_cn": info.get("name_cn") or uid,
+                "name_en": info.get("name_en") or uid,
+                "cost": info.get("cost") or 1,
+                "traits": info.get("traits_cn") or [],
+                "icon_url": info.get("icon_url") or "",
+                "fallback_urls": list(info.get("fallback_urls") or []),
+                "local_icon": f"icons/units/{uid}.png",
+            }
+            tf_id_to_api.setdefault(uid, api)
 
 
 def _extract_item_ids_from_value(raw_val: Any) -> list[str]:
@@ -1763,13 +1809,15 @@ def _download_image_as_png(
     dest_path: Path,
     force: bool,
     fallback_url: str = "",
+    fallback_urls: list[str] | None = None,
 ) -> tuple[str, bool, str]:
     """下载图片资源并统一保存为无损 RGBA PNG（支持主备 URL 自动回退）。"""
     if dest_path.exists() and not force:
         if dest_path.read_bytes()[:8] == PNG_MAGIC:
             return key, True, "已存在，跳过"
 
-    urls_to_try = [u for u in (url, fallback_url) if u]
+    urls_to_try = [u for u in (url, fallback_url, *(fallback_urls or [])) if u]
+    urls_to_try = list(dict.fromkeys(urls_to_try))
     if not urls_to_try:
         return key, False, "缺少 icon_url"
 
@@ -1819,6 +1867,7 @@ def download_icons_batch(
                 dest_dir / f"{key}.png",
                 force or (bool(prev_urls) and prev_urls.get(key) != info.get("icon_url", "")),
                 info.get("fallback_icon_url", ""),
+                info.get("fallback_urls") or [],
             )
             for key, info in entries.items()
         ]
@@ -1833,6 +1882,50 @@ def download_icons_batch(
                 print(f"  [WARN] {key}.png -> {msg}")
 
     return ok_count, fail_count
+
+
+def repair_unhealthy_unit_icons(
+    session: requests.Session,
+    active_units: dict[str, dict[str, Any]],
+    champions_section: dict[str, Any],
+    dest_dir: Path,
+) -> tuple[int, int]:
+    """覆盖缺失、过小或纯色占位英雄头像。"""
+    by_api = champions_section.get("by_api", {})
+    repair_entries: dict[str, dict[str, Any]] = {}
+    unit_entries: dict[str, dict[str, Any]] = dict(by_api)
+    unit_entries.update(active_units)
+    for uid, info in unit_entries.items():
+        path = dest_dir / f"{uid}.png"
+        unhealthy = not path.exists() or path.stat().st_size < 1024
+        if not unhealthy:
+            try:
+                with Image.open(path) as im:
+                    stddev = ImageStat.Stat(im.convert("RGB")).stddev
+                    unhealthy = max(stddev) < 5.0
+            except Exception:
+                unhealthy = True
+        if not unhealthy:
+            continue
+        api = str(info.get("apiName") or uid)
+        cd_info = by_api.get(api) or info
+        icon_url = str(cd_info.get("icon_url") or info.get("icon_url") or "")
+        if icon_url:
+            repair_entries[uid] = {
+                "icon_url": icon_url,
+                "fallback_icon_url": str(info.get("icon_url") or ""),
+                "fallback_urls": list(cd_info.get("fallback_urls") or []),
+            }
+    if not repair_entries:
+        return 0, 0
+    return download_icons_batch(
+        session,
+        repair_entries,
+        dest_dir,
+        force=True,
+        max_workers=8,
+        verbose_ok=False,
+    )
 
 
 def save_json(path: Path, payload: Any) -> None:
@@ -1954,6 +2047,7 @@ def sync_all(
     augments_section = parse_augments(raw_augments, cdragon)
     search_section = parse_search_index(raw_index, compositions, augments_section)
     champions_section, active_units = enrich_champions_with_tf_units(cdragon, raw_entity_units, set_key=set_key)
+    ensure_active_units_from_compositions(champions_section, compositions)
     traits_section = build_traits_map(raw_entity_traits, zh_data, en_data, set_num_hint)
 
     meta_stats: dict[str, Any] = {
@@ -2027,10 +2121,20 @@ def sync_all(
 
     if active_units:
         notify(f"正在同步英雄头像 ({len(active_units)}张)...")
+        unit_entries = dict(champions_section.get("by_api", {}))
+        unit_entries.update(active_units)
         unit_ok, unit_fail = download_icons_batch(
-            session, active_units, ICONS_UNITS_DIR, force=force_icons, max_workers=12, verbose_ok=False
+            session, unit_entries, ICONS_UNITS_DIR, force=force_icons, max_workers=12, verbose_ok=False
         )
         print(f"[DONE] 英雄头像同步完成: 成功 {unit_ok} 个, 失败 {unit_fail} 个。")
+        repair_ok, repair_fail = repair_unhealthy_unit_icons(
+            session,
+            active_units,
+            champions_section,
+            ICONS_UNITS_DIR,
+        )
+        if repair_ok or repair_fail:
+            print(f"[DONE] 英雄头像健康修复完成: 成功 {repair_ok} 个, 失败 {repair_fail} 个。")
 
     trait_entries = {
         k: v for k, v in traits_section.items() if isinstance(v, dict) and v.get("icon_url")

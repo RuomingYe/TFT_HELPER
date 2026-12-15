@@ -21,9 +21,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
+import gc
 import json
 import os
+from collections import OrderedDict
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -66,6 +70,48 @@ COMPLETED_ITEMS_ICONS_DIR = BASE_DIR / "icons" / "completed_items"
 AUGMENTS_ICONS_DIR = BASE_DIR / "icons" / "augments"
 UNITS_ICONS_DIR = BASE_DIR / "icons" / "units"
 UI_CONFIG_PATH = BASE_DIR / "data" / "ui_config.json"
+APP_ICON_PATH = BASE_DIR / "icons" / "app_icon.png"
+
+
+@dataclass(frozen=True)
+class Theme:
+    """统一的界面颜色与字号配置。"""
+
+    gold: str = "#FFD700"
+    green: str = "#22C55E"
+    blue: str = "#2563EB"
+    danger: str = "#EF4444"
+    text: str = "#FFFFFF"
+    muted: str = "#C9DAEE"
+    panel: str = "#0A0E16"
+
+
+I18N = {
+    "zh": {
+        "sync": "更新",
+        "compendium": "阵容图鉴",
+        "top3": "Top 3 契合阵容",
+        "target": "目标阵容",
+        "set_target": "🎯 设为目标阵容",
+        "current_target": "✓ 当前目标",
+        "clear": "清除",
+        "language": "EN",
+        "grades": {"S": "★ S级 · 必拿", "A": "A级 · 推荐", "B": "B级 · 常规", "C": "C级 · 慎选", "D": "D级 · 避坑"},
+    },
+    "en": {
+        "sync": "Update",
+        "compendium": "Comps",
+        "top3": "Top 3 Comps",
+        "target": "Target",
+        "set_target": "🎯 Set Target",
+        "current_target": "✓ Current Target",
+        "clear": "Clear",
+        "language": "中",
+        "grades": {"S": "★ S · Must", "A": "A · Recommended", "B": "B · Standard", "C": "C · Risky", "D": "D · Avoid"},
+    },
+}
+
+THEME = Theme()
 
 WM_HOTKEY = 0x0312
 HOTKEY_ID_TOGGLE_VISIBLE = 1001
@@ -93,6 +139,17 @@ COST_COLORS = {
     6: "#EC4899",
     7: "#EF4444",
 }
+
+
+def trim_working_set() -> None:
+    """主动归还 Windows 进程闲置物理内存。"""
+    if sys.platform != "win32":
+        gc.collect()
+        return
+    try:
+        ctypes.windll.kernel32.SetProcessWorkingSetSize(-1, -1, -1)
+    finally:
+        gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -129,45 +186,89 @@ class Win32HotkeyFilter(QAbstractNativeEventFilter):
 # ---------------------------------------------------------------------------
 
 class IconCache:
-    """缓存本地散件、海克斯与英雄头像 QPixmap，支持热更新后清空重载。"""
+    """最多缓存 120 张 48×48 QPixmap，按需加载并淘汰旧项。"""
 
-    def __init__(self) -> None:
-        self._cache: dict[tuple[str, int, str], QPixmap] = {}
+    def __init__(self, tf_id_to_api: dict[str, str] | None = None) -> None:
+        self._cache: OrderedDict[tuple[str, str], QPixmap] = OrderedDict()
+        self._limit = 120
+        self._tf_id_to_api = tf_id_to_api or {}
+        self._api_to_tf_id = {api: tf for tf, api in self._tf_id_to_api.items()}
+        self._unit_aliases: dict[str, Path] = {}
+        self._rebuild_unit_aliases()
+
+    def _rebuild_unit_aliases(self) -> None:
+        for path in UNITS_ICONS_DIR.glob("*.png"):
+            self._unit_aliases.setdefault(self._normalize_unit_key(path.stem), path)
+
+    @staticmethod
+    def _normalize_unit_key(raw_id: str) -> str:
+        value = str(raw_id or "").strip()
+        value = re.sub(r"^(?:DA_|TFT\d+_)", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"\d+$", "", value)
+        return re.sub(r"[^a-z0-9]", "", value.lower())
+
+    def _resolve_unit_path(self, unit_id: str) -> Path:
+        direct = UNITS_ICONS_DIR / f"{unit_id}.png"
+        if direct.exists():
+            return direct
+
+        candidates = [unit_id]
+        api_id = self._tf_id_to_api.get(unit_id)
+        if api_id:
+            candidates.append(api_id)
+        tf_id = self._api_to_tf_id.get(unit_id)
+        if tf_id:
+            candidates.append(tf_id)
+        for candidate in candidates:
+            alias = self._normalize_unit_key(candidate)
+            if alias in self._unit_aliases:
+                return self._unit_aliases[alias]
+        return direct
 
     def clear(self) -> None:
         self._cache.clear()
+        self._unit_aliases.clear()
+        self._rebuild_unit_aliases()
+
+    def _get(self, key: tuple[str, str], path: Path, shape: str, fallback_color: QColor | None = None) -> QPixmap:
+        if key in self._cache:
+            pixmap = self._cache.pop(key)
+            self._cache[key] = pixmap
+            return pixmap
+        pixmap = self._load_scaled(path, 48, shape, fallback_color)
+        self._cache[key] = pixmap
+        if len(self._cache) > self._limit:
+            self._cache.popitem(last=False)
+        return pixmap
 
     def get_item_pixmap(self, api_name: str, size: int) -> QPixmap:
-        key = (f"item:{api_name}", size, "square")
-        if key not in self._cache:
-            self._cache[key] = self._load_scaled(ITEMS_ICONS_DIR / f"{api_name}.png", size, "square")
-        return self._cache[key]
+        key = (f"item:{api_name}", "square")
+        return self._get(key, ITEMS_ICONS_DIR / f"{api_name}.png", "square").scaled(
+            size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
 
     def get_completed_item_pixmap(self, item_id: str, size: int) -> QPixmap:
-        key = (f"citem:{item_id}", size, "rounded")
-        if key not in self._cache:
-            comp_path = COMPLETED_ITEMS_ICONS_DIR / f"{item_id}.png"
-            target_path = comp_path if comp_path.exists() else (ITEMS_ICONS_DIR / f"{item_id}.png")
-            self._cache[key] = self._load_scaled(target_path, size, "rounded")
-        return self._cache[key]
+        key = (f"citem:{item_id}", "rounded")
+        comp_path = COMPLETED_ITEMS_ICONS_DIR / f"{item_id}.png"
+        target_path = comp_path if comp_path.exists() else (ITEMS_ICONS_DIR / f"{item_id}.png")
+        return self._get(key, target_path, "rounded").scaled(
+            size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
 
     def get_augment_pixmap(self, aug_id: str, size: int) -> QPixmap:
-        key = (f"aug:{aug_id}", size, "circle")
-        if key not in self._cache:
-            self._cache[key] = self._load_scaled(AUGMENTS_ICONS_DIR / f"{aug_id}.png", size, "circle")
-        return self._cache[key]
+        key = (f"aug:{aug_id}", "circle")
+        return self._get(key, AUGMENTS_ICONS_DIR / f"{aug_id}.png", "circle").scaled(
+            size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
 
     def get_unit_pixmap(self, unit_id: str, size: int, cost: int = 1) -> QPixmap:
-        key = (f"unit:{unit_id}:{cost}", size, "rounded")
-        if key not in self._cache:
-            pm = self._load_scaled(
-                UNITS_ICONS_DIR / f"{unit_id}.png",
-                size,
-                "rounded",
-                fallback_color=QColor(COST_COLORS.get(cost, "#4A5568")),
-            )
-            self._cache[key] = pm
-        return self._cache[key]
+        key = (f"unit:{unit_id}:{cost}", "rounded")
+        return self._get(
+            key,
+            self._resolve_unit_path(unit_id),
+            "rounded",
+            fallback_color=QColor(COST_COLORS.get(cost, "#4A5568")),
+        ).scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
     @staticmethod
     def _load_scaled(
@@ -302,28 +403,14 @@ class VisionWorker(QThread):
         self._paused = False
         self._force_scan = False
         self._force_preview = False
-        self._last_signature: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
-        self._last_items: list[str] = []
-        self._last_shop_units: list[str] = []
-        self._last_shop_slots: list[dict[str, Any]] = []
-        self._locked_units: list[str] = []
         self.target_comp_slug: str | None = None
-        self._cycle_count: int = 0
         self._preview_emitted = False
-
-    def set_locked_units(self, units: list[str]) -> None:
-        self._locked_units = list(dict.fromkeys(units))
-        self._last_signature = None
 
     def set_target_comp_slug(self, slug: str | None) -> None:
         self.target_comp_slug = slug
-        self._last_signature = None
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
-
-    def reset_signature(self) -> None:
-        self._last_signature = None
 
     def request_immediate_scan(self) -> None:
         self._force_scan = True
@@ -357,22 +444,19 @@ class VisionWorker(QThread):
         rec["scan_ms"] = 0.0
         return rec
 
-    def _run_live_cycle(self, force: bool) -> tuple[list[str], bool, float]:
+    def _run_live_cycle(self) -> tuple[list[str], bool, float]:
         # 后台只做轻量海克斯弹窗检测；不再扫描羁绊、装备或商店。
         vp = self.vision.get_game_viewport()
         if not VisionEngine._is_valid_game_viewport(vp):
-            self._last_signature = None
             rec = self.recommender.recommend(
                 owned_components=[],
                 offered_augments=[],
-                owned_units=list(self._locked_units),
                 target_comp_slug=self.target_comp_slug,
                 top_k=3,
             )
             rec["is_preview"] = False
             rec["is_augment_screen"] = False
             rec["owned_components"] = []
-            rec["locked_units"] = list(self._locked_units)
             rec["scan_ms"] = 0.0
             self.recommendation_updated.emit(rec)
             return [], False, 0.0
@@ -388,18 +472,9 @@ class VisionWorker(QThread):
         )
         scan_ms = float(scan.get("elapsed_ms", 0.0) or 0.0)
 
-        active_units = list(self._locked_units)
-
-        signature = (
-            tuple(sorted(owned_items)),
-            tuple(x or "" for x in offered_augs),
-            tuple(sorted(active_units)),
-        )
-        self._last_signature = signature
         rec = self.recommender.recommend(
             owned_components=owned_items,
             offered_augments=offered_augs,
-            owned_units=active_units,
             target_comp_slug=self.target_comp_slug,
             top_k=3,
         )
@@ -415,7 +490,6 @@ class VisionWorker(QThread):
         rec["is_preview"] = False
         rec["is_augment_screen"] = is_aug_screen
         rec["owned_components"] = owned_items
-        rec["locked_units"] = list(self._locked_units)
         rec["scan_ms"] = scan_ms
         self.recommendation_updated.emit(rec)
         return owned_items, is_aug_screen, scan_ms
@@ -425,6 +499,11 @@ class VisionWorker(QThread):
             try:
                 vp = self.vision.get_game_viewport()
                 self.viewport_updated.emit(vp)
+                poll_interval = (
+                    self.interval_sec
+                    if VisionEngine._is_valid_game_viewport(vp)
+                    else 2.5
+                )
 
                 if not self._paused:
                     force_now = self._force_scan
@@ -435,7 +514,7 @@ class VisionWorker(QThread):
                         self.recommendation_updated.emit(self.build_preview_payload(include_augments=True))
                     elif vp.is_game_window:
                         self._preview_emitted = False
-                        owned_items, is_aug, scan_ms = self._run_live_cycle(force=force_now)
+                        owned_items, is_aug, scan_ms = self._run_live_cycle()
                         if force_now:
                             if vp.match_tier == 3:
                                 log_visible_windows()
@@ -472,7 +551,7 @@ class VisionWorker(QThread):
                 except Exception:
                     pass
 
-            steps = max(1, int(round(self.interval_sec / 0.05)))
+            steps = max(1, int(round(poll_interval / 0.05)))
             for _ in range(steps):
                 if not self._running or self._force_scan or self._force_preview:
                     break
@@ -551,7 +630,7 @@ class AugmentBadgeOverlay(QWidget):
         super().showEvent(event)
         self._apply_win32_transparent()
 
-    def update_data(self, aug: dict[str, Any], ui_scale: float) -> int:
+    def update_data(self, aug: dict[str, Any], ui_scale: float, language: str = "zh") -> int:
         base_fs = max(11, min(16, int(round(8.0 + 4.5 * ui_scale))))
         grade_fs = max(11, min(17, base_fs + 1))
         small_fs = max(9, base_fs - 1)
@@ -562,13 +641,7 @@ class AugmentBadgeOverlay(QWidget):
         is_best = bool(aug.get("is_recommended"))
         border_col = "#FFD859" if is_best else grade_color
 
-        grade_titles = {
-            "S": "★ S级 · 必拿",
-            "A": "A级 · 推荐",
-            "B": "B级 · 常规",
-            "C": "C级 · 慎选",
-            "D": "D级 · 避坑",
-        }
+        grade_titles = I18N[language]["grades"]
         badge_title = grade_titles.get(fit_grade, str(aug.get("fit_badge_text") or "B级 · 常规"))
         avp_val = aug.get("avp")
         if isinstance(avp_val, (int, float)):
@@ -636,7 +709,7 @@ class AugmentHighlightOverlay(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         self.frame = QFrame(self)
         self.frame.setStyleSheet(
-            "background-color: rgba(0,0,0,0); border: 3px solid #FFD700; "
+            f"background-color: rgba(0,0,0,0); border: 3px solid {THEME.gold}; "
             "border-radius: 14px;"
         )
         glow = QGraphicsDropShadowEffect(self.frame)
@@ -709,7 +782,7 @@ class TFTOverlayWindow(QWidget):
         super().__init__()
         self.vision = vision
         self.recommender = recommender
-        self.icon_cache = IconCache()
+        self.icon_cache = IconCache(self.recommender.tf_unit_to_api)
 
         self._click_through = False
         self._dragging = False
@@ -719,10 +792,8 @@ class TFTOverlayWindow(QWidget):
 
         self._selected_cost_filter: int | None = None
         self._selected_unit_ids: list[str] = []
-        self._locked_units: list[str] = []
         self.target_comp_slug: str | None = None
         self._detail_target_btn: QPushButton | None = None
-        self._last_shop_units: list[str] = []
         self._unit_buttons: dict[str, QPushButton] = {}
         self._cost_buttons: dict[int | None, QPushButton] = {}
 
@@ -738,6 +809,7 @@ class TFTOverlayWindow(QWidget):
         self._was_in_game = False
         self._in_game_entered_at = 0.0
         self._last_auto_sync_at = 0.0
+        self.language = "zh"
 
         self._completed_by_cn: dict[str, dict[str, Any]] = {}
         self._rebuild_completed_lookup()
@@ -752,6 +824,8 @@ class TFTOverlayWindow(QWidget):
         self._build_ui()
         self._apply_theme(scale=1.0)
         self._load_ui_config()
+        self.recommender.set_language(self.language)
+        self._apply_language()
 
         self.worker = VisionWorker(
             vision=self.vision,
@@ -766,6 +840,9 @@ class TFTOverlayWindow(QWidget):
         self.worker.start()
 
         self._refresh_target_comp_bar()
+        if self._detail_target_btn is not None:
+            key = "current_target" if self._detail_target_btn.text().startswith(("✓", "✓")) else "set_target"
+            self._detail_target_btn.setText(I18N[self.language][key])
 
         vp = self.vision.get_game_viewport()
         self._on_viewport_updated(vp)
@@ -798,6 +875,8 @@ class TFTOverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumSize(180, 200)
         self.setMaximumSize(16777215, 16777215)
+        if APP_ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
 
     def _apply_win32_click_through(self, enabled: bool) -> None:
         if sys.platform != "win32":
@@ -832,6 +911,8 @@ class TFTOverlayWindow(QWidget):
             return
         try:
             cfg = json.loads(UI_CONFIG_PATH.read_text(encoding="utf-8"))
+            if cfg.get("language") in ("zh", "en"):
+                self.language = cfg["language"]
             if cfg.get("user_dragged") and isinstance(cfg.get("x"), int) and isinstance(cfg.get("y"), int):
                 self.user_dragged = True
                 self.move(cfg["x"], cfg["y"])
@@ -841,10 +922,34 @@ class TFTOverlayWindow(QWidget):
     def _save_ui_config(self) -> None:
         try:
             UI_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"user_dragged": self.user_dragged, "x": self.x(), "y": self.y()}
+            payload = {
+                "user_dragged": self.user_dragged,
+                "x": self.x(),
+                "y": self.y(),
+                "language": self.language,
+            }
             UI_CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+    def _toggle_language(self) -> None:
+        self.language = "en" if self.language == "zh" else "zh"
+        self.recommender.set_language(self.language)
+        self._apply_language()
+        self._save_ui_config()
+
+    def _apply_language(self) -> None:
+        labels = I18N[self.language]
+        self.btn_language.setText(labels["language"])
+        self.btn_sync.setText(labels["sync"])
+        self.btn_compendium.setText(labels["compendium"])
+        self.comps_header.setText(labels["top3"])
+        self.target_comp_clear_btn.setText(labels["clear"])
+        self._refresh_target_comp_bar()
+        if self._last_payload:
+            self._render_payload(self._last_payload)
+        self._refresh_drawer_units()
+        self._refresh_drawer_comps()
 
     # -----------------------------------------------------------------------
     # UI 构建：左侧主 HUD 面板 + 右侧可扩展【阵容图鉴】抽屉
@@ -906,6 +1011,11 @@ class TFTOverlayWindow(QWidget):
         self.btn_compendium.setToolTip("展开/收起【阵容图鉴与棋子筛选】面板")
         self.btn_compendium.clicked.connect(self.toggle_compendium_drawer)
         action_row.addWidget(self.btn_compendium)
+
+        self.btn_language = QPushButton(I18N[self.language]["language"])
+        self.btn_language.setObjectName("MiniBtn")
+        self.btn_language.clicked.connect(self._toggle_language)
+        action_row.addWidget(self.btn_language)
 
         action_row.addStretch(1)
         self.main_layout.addLayout(action_row)
@@ -1335,8 +1445,6 @@ class TFTOverlayWindow(QWidget):
         s = self._ui_scale
         base_fs = max(10, min(16, int(round(7.0 + 4.5 * s))))
         small_fs = max(9, base_fs - 1)
-        item_icon_sz = max(16, int(round(22 * s)))
-        aug_icon_sz = max(24, int(round(32 * s)))
         mini_icon_sz = max(13, int(round(16 * s)))
 
         # --- 2) Top 3 推荐阵容卡片 ---
@@ -1468,7 +1576,7 @@ class TFTOverlayWindow(QWidget):
                 badge.hide()
                 continue
 
-            badge_w = badge.update_data(rec, self._ui_scale)
+            badge_w = badge.update_data(rec, self._ui_scale, self.language)
             badge_h = max(44, badge.height())
             card_bbox = rec.get("card_bbox")
             if not (
@@ -1521,35 +1629,17 @@ class TFTOverlayWindow(QWidget):
             self._augment_highlight.show()
         self._augment_highlight.raise_()
 
-    def _toggle_lock_unit(self, unit_id: str) -> None:
-        if unit_id in self._locked_units:
-            self._locked_units.remove(unit_id)
-        else:
-            if len(self._locked_units) >= 5:
-                self._locked_units.pop(0)
-            self._locked_units.append(unit_id)
-        self.worker.set_locked_units(self._locked_units)
-        self._recompute_from_locked_units()
-
-    def _clear_locked_units(self) -> None:
-        self._locked_units.clear()
-        self.worker.set_locked_units([])
-        self._recompute_from_locked_units()
-
-    def _recompute_from_locked_units(self) -> None:
+    def _recompute_target_comp(self) -> None:
         prev = self._last_payload or {}
         owned_items = list(prev.get("owned_components") or [])
         rec = self.recommender.recommend(
             owned_components=owned_items,
-            owned_units=list(self._locked_units),
             target_comp_slug=self.target_comp_slug,
             top_k=3,
         )
         rec["is_preview"] = bool(prev.get("is_preview", False))
         rec["is_augment_screen"] = bool(prev.get("is_augment_screen", False))
         rec["owned_components"] = owned_items
-        rec["detected_shop_units"] = list(self._last_shop_units)
-        rec["locked_units"] = list(self._locked_units)
         self._on_recommendation_updated(rec)
 
     def _open_comp_from_hud(self, slug: str) -> None:
@@ -1568,6 +1658,11 @@ class TFTOverlayWindow(QWidget):
             self._refresh_drawer_units()
             self._refresh_drawer_comps()
             self.drawer_stack.setCurrentIndex(0)
+        else:
+            self._clear_layout(self.units_grid)
+            self._clear_layout(self.comp_list_layout)
+            self._clear_layout(self.comp_detail_layout)
+            trim_working_set()
         if self._last_viewport:
             self._reposition_to_viewport(self._last_viewport, force_apply=True)
 
@@ -1590,8 +1685,8 @@ class TFTOverlayWindow(QWidget):
         self._refresh_target_comp_bar()
         self._refresh_drawer_comps()
         if self._detail_target_btn is not None:
-            self._detail_target_btn.setText("✓ 当前目标")
-        self._recompute_from_locked_units()
+            self._detail_target_btn.setText(I18N[self.language]["current_target"])
+        self._recompute_target_comp()
 
     def _clear_target_comp(self) -> None:
         self.target_comp_slug = None
@@ -1599,8 +1694,8 @@ class TFTOverlayWindow(QWidget):
         self._refresh_target_comp_bar()
         self._refresh_drawer_comps()
         if self._detail_target_btn is not None:
-            self._detail_target_btn.setText("🎯 设为目标阵容")
-        self._recompute_from_locked_units()
+            self._detail_target_btn.setText(I18N[self.language]["set_target"])
+        self._recompute_target_comp()
 
     def _refresh_target_comp_bar(self) -> None:
         if not self.target_comp_slug:
@@ -1610,9 +1705,9 @@ class TFTOverlayWindow(QWidget):
             (c for c in self.recommender.compositions if c.get("slug") == self.target_comp_slug),
             None,
         )
-        name = comp.get("name_cn", self.target_comp_slug) if comp else self.target_comp_slug
+        name = self.recommender.get_comp_name(comp) if comp else self.target_comp_slug
         self.target_comp_lbl.setText(
-            f"🎯 目标阵容：{name}（海克斯将按此阵容评级）"
+            f"🎯 {I18N[self.language]['target']}：{name}"
         )
         self.target_comp_bar.setVisible(True)
 
@@ -1716,7 +1811,9 @@ class TFTOverlayWindow(QWidget):
             lay.addLayout(top)
 
             target_btn = QPushButton(
-                "✓ 当前目标" if comp["slug"] == self.target_comp_slug else "🎯 设为目标阵容"
+                I18N[self.language]["current_target"]
+                if comp["slug"] == self.target_comp_slug
+                else I18N[self.language]["set_target"]
             )
             target_btn.setObjectName("MiniBtn")
             target_btn.clicked.connect(
@@ -1772,7 +1869,9 @@ class TFTOverlayWindow(QWidget):
         title_lbl.setTextFormat(Qt.TextFormat.RichText)
         nav.addWidget(title_lbl, 1)
         target_btn = QPushButton(
-            "✓ 当前目标" if slug == self.target_comp_slug else "🎯 设为目标阵容"
+            I18N[self.language]["current_target"]
+            if slug == self.target_comp_slug
+            else I18N[self.language]["set_target"]
         )
         target_btn.setObjectName("MiniBtn")
         target_btn.clicked.connect(lambda _chk, sl=slug: self._set_target_comp(sl))
@@ -2174,7 +2273,6 @@ class TFTOverlayWindow(QWidget):
                 self._rebuild_completed_lookup()
                 self.vision.reload_assets()
                 self.icon_cache.clear()
-                self.worker.reset_signature()
 
                 if self.drawer_open:
                     self._refresh_drawer_units()
@@ -2204,6 +2302,7 @@ class TFTOverlayWindow(QWidget):
             self._set_status_color("#FF8585")
 
         self.worker.set_paused(False)
+        trim_working_set()
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if not self._click_through and event.button() == Qt.MouseButton.LeftButton:
@@ -2236,6 +2335,8 @@ class TFTOverlayWindow(QWidget):
         self.worker.stop()
         if self._sync_worker and self._sync_worker.isRunning():
             self._sync_worker.wait(3000)
+        self.icon_cache.clear()
+        trim_working_set()
         super().closeEvent(event)
 
 
@@ -2264,9 +2365,7 @@ def unregister_global_hotkeys() -> None:
 
 def setup_tray_icon(app: QApplication, overlay: TFTOverlayWindow) -> QSystemTrayIcon:
     tray = QSystemTrayIcon(app)
-    sample_icon = next(ITEMS_ICONS_DIR.glob("*.png"), None)
-    if sample_icon:
-        tray.setIcon(QIcon(str(sample_icon)))
+    tray.setIcon(QIcon(str(APP_ICON_PATH)))
     tray.setToolTip("云顶之弈 HUD 辅助悬浮窗 (F8显隐 / F9穿透解锁 / F10归位)")
 
     menu = QMenu()

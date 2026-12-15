@@ -462,7 +462,6 @@ class EntityResolver:
                 "traits": cd_hit.get("traits_cn") or [],
                 "icon_url": cd_hit.get("icon_url") or "",
                 "local_icon": f"icons/units/{raw}.png",
-                "team_planner_code": cd_hit.get("team_planner_code", "000"),
             }
         else:
             existing_c = self.champions_by_api.get(raw) or {}
@@ -478,7 +477,6 @@ class EntityResolver:
                 "traits": existing_c.get("traits_cn") or [],
                 "icon_url": existing_c.get("icon_url") or "",
                 "local_icon": f"icons/units/{raw}.png",
-                "team_planner_code": existing_c.get("team_planner_code", "000"),
             }
 
         self.champions_by_api[raw] = {
@@ -488,7 +486,6 @@ class EntityResolver:
             "cost": info["cost"],
             "traits_cn": info["traits"],
             "icon_url": info["icon_url"],
-            "team_planner_code": info["team_planner_code"],
         }
         self.active_units[raw] = info
         self.unit_key_lookup[raw] = raw

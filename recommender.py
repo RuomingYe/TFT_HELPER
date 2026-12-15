@@ -139,7 +139,16 @@ class RecommenderEngine:
 
     def __init__(self, meta_path: Path = DEFAULT_META_PATH) -> None:
         self.meta_path = Path(meta_path)
+        self.language = "zh"
         self.reload()
+
+    def set_language(self, language: str) -> None:
+        self.language = "en" if language == "en" else "zh"
+
+    def _localized(self, info: dict[str, Any], fallback: str = "") -> str:
+        if self.language == "en":
+            return str(info.get("name_en") or info.get("name_cn") or fallback)
+        return str(info.get("name_cn") or info.get("name_en") or fallback)
 
     def reload(self) -> None:
         """从磁盘重新加载 data/meta_stats.json 并预建内存索引。"""
@@ -147,10 +156,13 @@ class RecommenderEngine:
             raise FileNotFoundError(f"未找到本地数据库 {self.meta_path}，请先运行阶段一 sync_tftable.py。")
 
         data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        aug_section = data.get("augments", {})
+        for aug_info in (aug_section.get("by_id") or {}).values():
+            if isinstance(aug_info, dict):
+                aug_info.pop("desc_en", None)
         self.meta_info: dict[str, Any] = data.get("meta", {})
         self.compositions: list[dict[str, Any]] = data.get("compositions", [])
 
-        aug_section = data.get("augments", {})
         self.augments_by_id: dict[str, dict[str, Any]] = aug_section.get("by_id", {})
 
         items_section = data.get("items", {})
@@ -190,10 +202,7 @@ class RecommenderEngine:
             if isinstance(info, dict):
                 norm = normalize_token(api)
                 current = self._unit_lookup_by_norm.get(norm)
-                if current is None or (
-                    str(current.get("team_planner_code") or "000") == "000"
-                    and str(info.get("team_planner_code") or "000") != "000"
-                ):
+                if current is None:
                     self._unit_lookup_by_norm[norm] = info
 
     def _build_precomputed_indexes(self) -> None:
@@ -240,15 +249,16 @@ class RecommenderEngine:
     # -----------------------------------------------------------------------
 
     def get_component_cn(self, comp_api: str) -> str:
-        return self.components_meta.get(comp_api, {}).get("name_cn", comp_api.replace("TFT_Item_", ""))
+        info = self.components_meta.get(comp_api, {})
+        return self._localized(info, comp_api.replace("TFT_Item_", ""))
 
     def get_item_cn(self, item_id: str) -> str:
-        return self.completed_items.get(item_id, {}).get("name_cn", item_id)
+        return self._localized(self.completed_items.get(item_id, {}), item_id)
 
     def get_unit_cn(self, unit_id: str) -> str:
         api = self.tf_unit_to_api.get(unit_id, unit_id)
         info = self.champions_by_api.get(api) or self.champions_by_api.get(unit_id) or {}
-        return info.get("name_cn") or unit_id.replace("DA_", "").replace("19", "")
+        return self._localized(info, unit_id.replace("DA_", "").replace("19", ""))
 
     def _get_comp_core_units_cn(self, comp: dict[str, Any], limit: int = 5) -> list[str]:
         units = comp.get("units", [])
@@ -300,7 +310,7 @@ class RecommenderEngine:
                 matched_names: list[str] = []
                 for comp in ref_pool:
                     if item_id in comp.get("recommended_items", []):
-                        matched_names.append(comp.get("name_cn", comp.get("slug", "")))
+                        matched_names.append(self._localized(comp, comp.get("slug", "")))
 
                 # 基础通用/热门成装排序权重：适配高强度阵容数量 + IDF 含金量（纹章排在常规成装后除非专精）
                 avp_bonus = sum(max(0.0, 5.2 - float(c.get("avp") or 4.5)) for c in ref_pool if item_id in c.get("recommended_items", []))
@@ -309,7 +319,7 @@ class RecommenderEngine:
                 results.append(
                     CraftableItemSuggestion(
                         item_id=item_id,
-                        name_cn=info.get("name_cn", item_id),
+                        name_cn=self._localized(info, item_id),
                         name_en=info.get("name_en", item_id),
                         components=info.get("composition", parts),
                         components_cn=info.get("composition_cn", [self.get_component_cn(c1), self.get_component_cn(c2)]),
@@ -332,7 +342,7 @@ class RecommenderEngine:
         related_slugs = set(aug_info.get("related_slugs") or [])
         aug_tokens = _extract_trait_tokens(aug_id)
         aug_tokens.update(_extract_trait_tokens(str(aug_info.get("name_en", ""))))
-        desc_en = str(aug_info.get("desc_en", "")).lower()
+        desc_en = str(aug_info.get("desc_cn", "")).lower()
 
         synergies: list[tuple[dict[str, Any], float]] = []
         for comp in self.compositions:
@@ -408,7 +418,7 @@ class RecommenderEngine:
             info = self.augments_by_id[aug_id]
             tier = info.get("tier")
             tier_label = info.get("tier_label", "未知")
-            desc_all = f"{info.get('name_en', '')} {info.get('desc_en', '')} {info.get('desc_cn', '')}".lower()
+            desc_all = f"{info.get('name_en', '')} {info.get('desc_cn', '')}".lower()
 
             score = 50.0
             reasons: list[str] = []
@@ -531,7 +541,7 @@ class RecommenderEngine:
             scored.append(
                 AugmentSuggestion(
                     aug_id=aug_id,
-                    name_cn=info.get("name_cn", aug_id),
+                    name_cn=self._localized(info, aug_id),
                     name_en=info.get("name_en", aug_id),
                     tier=tier,
                     tier_label=tier_label,
@@ -561,7 +571,6 @@ class RecommenderEngine:
         self,
         owned_components: list[str],
         active_augments: list[str] | None = None,
-        owned_units: list[str] | None = None,
         top_k: int = 3,
     ) -> list[CompRecommendation]:
         """综合 AVP 版本强度、当前已有/锁定棋子、散件可合成成装、海克斯契合度，推荐 Top 3 阵容。"""
@@ -665,7 +674,7 @@ class RecommenderEngine:
             recommendations.append(
                 CompRecommendation(
                     slug=slug,
-                    name_cn=comp.get("name_cn", slug),
+                    name_cn=self._localized(comp, slug),
                     name_en=comp.get("name_en", slug),
                     avp=avp,
                     win_share_pct=comp.get("win_share_pct"),
@@ -785,7 +794,6 @@ class RecommenderEngine:
         owned_components: list[str],
         offered_augments: list[str] | None = None,
         picked_augments: list[str] | None = None,
-        owned_units: list[str] | None = None,
         target_comp_slug: str | None = None,
         top_k: int = 3,
     ) -> dict[str, Any]:
@@ -799,7 +807,6 @@ class RecommenderEngine:
         top_comps = self.recommend_compositions(
             owned_components=[],
             active_augments=[],
-            owned_units=[],
             top_k=top_k,
         )
         ref_comp_dicts = [
@@ -845,57 +852,41 @@ class RecommenderEngine:
         """获取单个弈子的标准信息 (id, name_cn, cost)。"""
         if unit_id in self.active_units_map:
             u = self.active_units_map[unit_id]
-            code = str(u.get("team_planner_code") or "000")
-            if code == "000":
-                code = str(self._unit_lookup_by_norm.get(normalize_token(unit_id), {}).get("team_planner_code") or "000")
             return {
                 "id": unit_id,
-                "name_cn": u.get("name_cn") or self.get_unit_cn(unit_id),
+                "name_cn": self._localized(u, self.get_unit_cn(unit_id)),
                 "name_en": u.get("name_en") or unit_id,
                 "cost": int(u["cost"]) if isinstance(u.get("cost"), int) else 1,
-                "team_planner_code": code,
             }
         norm = normalize_token(unit_id)
         norm_info = self._unit_lookup_by_norm.get(norm)
         if norm_info:
             return {
                 "id": unit_id,
-                "name_cn": norm_info.get("name_cn") or self.get_unit_cn(unit_id),
+                "name_cn": self._localized(norm_info, self.get_unit_cn(unit_id)),
                 "name_en": norm_info.get("name_en") or unit_id,
                 "cost": int(norm_info["cost"]) if isinstance(norm_info.get("cost"), int) else 1,
-                "team_planner_code": str(norm_info.get("team_planner_code") or "000"),
             }
         api = self.tf_unit_to_api.get(unit_id, unit_id)
         info = self.champions_by_api.get(api) or self.champions_by_api.get(unit_id) or {}
         cost = info.get("cost")
         return {
             "id": unit_id,
-            "name_cn": info.get("name_cn") or self.get_unit_cn(unit_id),
+            "name_cn": self._localized(info, self.get_unit_cn(unit_id)),
             "name_en": info.get("name_en") or unit_id,
             "cost": int(cost) if isinstance(cost, int) else 1,
-            "team_planner_code": str(info.get("team_planner_code") or "000"),
         }
-
-    def build_team_planner_code(self, unit_ids: list[str]) -> str:
-        """严格生成 02 + 10 个英雄 3 位 hex + TFTSet19，共 40 字符。"""
-        codes: list[str] = []
-        for uid in unit_ids[:10]:
-            info = self.get_unit_info(uid)
-            code = str(info.get("team_planner_code") or "000").lower()
-            if code == "000":
-                norm_info = self._unit_lookup_by_norm.get(normalize_token(uid), {})
-                code = str(norm_info.get("team_planner_code") or "000").lower()
-            codes.append(code if re.fullmatch(r"[0-9a-f]{3}", code) else "000")
-        codes.extend(["000"] * (10 - len(codes)))
-        team_code = "02" + "".join(codes) + "TFTSet19"
-        if len(team_code) != 40:
-            raise ValueError(f"小队代码长度异常: {len(team_code)}")
-        return team_code
 
     def get_active_units(self, cost_filter: int | None = None) -> list[dict[str, Any]]:
         """获取本赛季可上场弈子清单（支持按 1~5 费筛选，用于阵容图鉴筛选器）。"""
         if self.active_units_map:
-            units = list(self.active_units_map.values())
+            units = [
+                {
+                    **u,
+                    "name_cn": self._localized(u, str(u.get("id") or "")),
+                }
+                for u in self.active_units_map.values()
+            ]
         else:
             seen_ids: set[str] = set()
             units = []
@@ -916,10 +907,13 @@ class RecommenderEngine:
 
     def get_trait_cn(self, trait_id: str) -> str:
         if trait_id in self.traits_map:
-            return self.traits_map[trait_id].get("name_cn") or trait_id
+            return self._localized(self.traits_map[trait_id], trait_id)
         s = re.sub(r"^DA_", "", trait_id)
         s = re.sub(r"\d+$", "", s)
         return s
+
+    def get_comp_name(self, comp: dict[str, Any]) -> str:
+        return self._localized(comp, str(comp.get("slug") or ""))
 
     def filter_compositions_by_units(self, selected_unit_ids: list[str]) -> list[dict[str, Any]]:
         """根据用户选中的 1~3 个场上棋子过滤推荐阵容，优先展示全部包含者并按 AVP 排序。"""
@@ -939,7 +933,7 @@ class RecommenderEngine:
             rows.append(
                 {
                     "slug": slug,
-                    "name_cn": comp.get("name_cn", slug),
+                    "name_cn": self._localized(comp, slug),
                     "name_en": comp.get("name_en", slug),
                     "avp": comp.get("avp"),
                     "win_share_pct": comp.get("win_share_pct"),
@@ -947,7 +941,6 @@ class RecommenderEngine:
                     "matched_count": len(matched),
                     "is_exact_match": len(matched) == len(selected) if selected else True,
                     "units_detail": units_detail,
-                    "team_planner_code": self.build_team_planner_code(comp.get("units") or []),
                 }
             )
 
@@ -981,7 +974,7 @@ class RecommenderEngine:
             recipe = self.item_recipes.get(it_id, []) or info.get("composition", [])
             return {
                 "id": it_id,
-                "name_cn": info.get("name_cn") or self.get_item_cn(it_id),
+                "name_cn": self._localized(info, self.get_item_cn(it_id)),
                 "components": recipe,
                 "components_cn": info.get("composition_cn") or [self.get_component_cn(c) for c in recipe],
             }
@@ -1207,7 +1200,7 @@ class RecommenderEngine:
             recommended_items.append(
                 {
                     "id": it_id,
-                    "name_cn": info.get("name_cn", it_id),
+                    "name_cn": self._localized(info, it_id),
                     "components": recipe,
                     "components_cn": info.get("composition_cn", [self.get_component_cn(c) for c in recipe]),
                 }
@@ -1261,7 +1254,7 @@ class RecommenderEngine:
             rel_slugs = set(ainfo.get("related_slugs") or [])
             aug_tokens = _extract_trait_tokens(aug_id)
             aug_tokens.update(_extract_trait_tokens(str(ainfo.get("name_en", ""))))
-            desc_low = f"{ainfo.get('name_en', '')} {ainfo.get('desc_en', '')} {ainfo.get('desc_cn', '')}".lower()
+            desc_low = f"{ainfo.get('name_en', '')} {ainfo.get('desc_cn', '')}".lower()
 
             syn = 0.0
             if aug_id in direct_augs or slug in rel_slugs:
@@ -1367,14 +1360,31 @@ class RecommenderEngine:
         if early_candidates:
             early_names = "、".join(f"{u['name_cn']}({u['cost']}费)" for u in early_candidates[:4])
             holder = early_candidates[0]["name_cn"]
-            transition_txt = (
-                f"前期过渡：优先用 {early_names} 打工凑羁绊，"
-                f"由 {holder} 暂带 {main_carry_name} 或 {main_tank_name} 的装备过渡。"
-            )
+            if self.language == "en":
+                transition_txt = (
+                    f"Early transition: use {early_names} to build traits; "
+                    f"{holder} temporarily holds {main_carry_name}/{main_tank_name} items."
+                )
+            else:
+                transition_txt = (
+                    f"前期过渡：优先用 {early_names} 打工凑羁绊，"
+                    f"由 {holder} 暂带 {main_carry_name} 或 {main_tank_name} 的装备过渡。"
+                )
         else:
-            transition_txt = f"前期过渡：优先留体系低费牌并合出 {main_carry_name} 核心装连胜过渡。"
+            transition_txt = (
+                f"Early transition: keep low-cost synergies and build {main_carry_name} items."
+                if self.language == "en"
+                else f"前期过渡：优先留体系低费牌并合出 {main_carry_name} 核心装连胜过渡。"
+            )
 
-        if carry_cost <= 2:
+        if self.language == "en":
+            if carry_cost <= 2:
+                tempo_txt = "Tempo: stay at 2 stages for interest; at 3-1/3-2, reroll at level 5-6 for 3-star core."
+            elif carry_cost == 3:
+                tempo_txt = "Tempo: level 4 at 2-1, 5 at 2-5, 6 at 3-2, then slow-roll at 7 on 4-1."
+            else:
+                tempo_txt = "Tempo: level 4 at 2-1, 5 at 2-5, 6 at 3-2, push 8 at 4-1/4-2 and search 2-star core."
+        elif carry_cost <= 2:
             tempo_txt = "升级节奏：【赌狗节奏】2阶段不升级吃利息，3-1 / 3-2 在 5~6 级卡利息慢 D 三星核心。"
         elif carry_cost == 3:
             tempo_txt = "升级节奏：【三费运营】2-1 升4，2-5 升5，3-2 升6，4-1 拉 7 级慢 D 三星主C与前排。"
@@ -1383,7 +1393,7 @@ class RecommenderEngine:
 
         return {
             "slug": slug,
-            "name_cn": comp.get("name_cn", slug),
+            "name_cn": self._localized(comp, slug),
             "name_en": comp.get("name_en", slug),
             "avp": comp.get("avp"),
             "win_share_pct": comp.get("win_share_pct"),
@@ -1391,7 +1401,6 @@ class RecommenderEngine:
             "units_detail": units_detail,
             "traits_cn": traits_cn,
             "carries_core_items": carries_core_items,
-            "team_planner_code": self.build_team_planner_code(comp.get("units") or []),
             "guide_ops": {
                 "transition": transition_txt,
                 "tempo": tempo_txt,
