@@ -96,6 +96,10 @@ I18N = {
         "current_target": "✓ 当前目标",
         "clear": "清除",
         "language": "EN",
+        "board": "4×7站位 ▸",
+        "guide": "攻略 ▸",
+        "back": "◂ 返回列表",
+        "no_game_preview": "● 未检测到游戏 · 预览",
         "grades": {"S": "★ S级 · 必拿", "A": "A级 · 推荐", "B": "B级 · 常规", "C": "C级 · 慎选", "D": "D级 · 避坑"},
     },
     "en": {
@@ -107,19 +111,62 @@ I18N = {
         "current_target": "✓ Current Target",
         "clear": "Clear",
         "language": "中",
+        "board": "4×7 Board ▸",
+        "guide": "Guide ▸",
+        "back": "◂ Back",
+        "no_game_preview": "● Game not detected · Preview",
         "grades": {"S": "★ S · Must", "A": "A · Recommended", "B": "B · Standard", "C": "C · Risky", "D": "D · Avoid"},
     },
 }
 
 THEME = Theme()
 
+
+def _advance_augment_confirmation(
+    streak: int,
+    last_frame_id: int | None,
+    is_active: bool,
+    frame_id: int | None,
+) -> tuple[int, int | None]:
+    """只按连续且不同的实际扫描帧推进海克斯防抖。"""
+    if not is_active or not isinstance(frame_id, int):
+        return 0, None
+    if frame_id == last_frame_id:
+        return streak, last_frame_id
+    if last_frame_id is not None and frame_id != last_frame_id + 1:
+        return 1, frame_id
+    return streak + 1, frame_id
+
+
+def _shop_slot_highlight_colors(
+    slots: list[dict[str, Any]],
+    target_unit_ids: set[str],
+    core_carry_ids: set[str],
+) -> dict[int, str]:
+    colors: dict[int, str] = {}
+    for slot in slots:
+        index = slot.get("slot_index")
+        unit_id = str(slot.get("unit_id") or "")
+        if (
+            isinstance(index, int)
+            and 0 <= index < 5
+            and unit_id in target_unit_ids
+        ):
+            colors[index] = THEME.gold if unit_id in core_carry_ids else THEME.green
+    return colors
+
+
 WM_HOTKEY = 0x0312
 HOTKEY_ID_TOGGLE_VISIBLE = 1001
 HOTKEY_ID_TOGGLE_LOCK = 1002
 HOTKEY_ID_RESET_POS = 1003
+HOTKEY_ID_TOGGLE_COMPENDIUM = 1004
 VK_F8 = 0x77
 VK_F9 = 0x78
 VK_F10 = 0x79
+VK_G = 0x47
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
@@ -159,11 +206,12 @@ def trim_working_set() -> None:
 class Win32HotkeyFilter(QAbstractNativeEventFilter):
     """捕获 Windows 原生 WM_HOTKEY 消息。"""
 
-    def __init__(self, on_f8, on_f9, on_f10) -> None:
+    def __init__(self, on_f8, on_f9, on_f10, on_compendium) -> None:
         super().__init__()
         self._on_f8 = on_f8
         self._on_f9 = on_f9
         self._on_f10 = on_f10
+        self._on_compendium = on_compendium
 
     def nativeEventFilter(self, eventType, message):  # type: ignore[override]
         if sys.platform == "win32" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -177,6 +225,9 @@ class Win32HotkeyFilter(QAbstractNativeEventFilter):
                     return True, 0
                 if msg.wParam == HOTKEY_ID_RESET_POS:
                     self._on_f10()
+                    return True, 0
+                if msg.wParam == HOTKEY_ID_TOGGLE_COMPENDIUM:
+                    self._on_compendium()
                     return True, 0
         return False, 0
 
@@ -379,7 +430,7 @@ class SyncWorker(QThread):
 
 
 class VisionWorker(QThread):
-    """每 0.8 秒轻量扫描屏幕中央 3 个海克斯标题，并周期性更新左侧备战席散件。"""
+    """低频扫描海克斯；仅设定目标阵容时额外扫描商店小区域。"""
 
     viewport_updated = pyqtSignal(object)          # GameViewport
     recommendation_updated = pyqtSignal(dict)
@@ -404,10 +455,23 @@ class VisionWorker(QThread):
         self._force_scan = False
         self._force_preview = False
         self.target_comp_slug: str | None = None
+        self.core_carry_ids: set[str] = set()
         self._preview_emitted = False
+        self._scan_frame_id = 0
 
     def set_target_comp_slug(self, slug: str | None) -> None:
         self.target_comp_slug = slug
+        self.core_carry_ids.clear()
+        if slug:
+            comp = next(
+                (c for c in self.recommender.compositions if c.get("slug") == slug),
+                None,
+            )
+            unit_ids = list((comp or {}).get("units") or [])[:9]
+            self.core_carry_ids.update(self.recommender.get_core_unit_ids(slug))
+            self.vision.load_target_unit_templates(unit_ids)
+        else:
+            self.vision.clear_target_unit_templates()
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
@@ -445,7 +509,7 @@ class VisionWorker(QThread):
         return rec
 
     def _run_live_cycle(self) -> tuple[list[str], bool, float]:
-        # 后台只做轻量海克斯弹窗检测；不再扫描羁绊、装备或商店。
+        # 常态只检测海克斯；仅设定目标阵容时额外捕获商店 ROI。
         vp = self.vision.get_game_viewport()
         if not VisionEngine._is_valid_game_viewport(vp):
             rec = self.recommender.recommend(
@@ -461,12 +525,32 @@ class VisionWorker(QThread):
             self.recommendation_updated.emit(rec)
             return [], False, 0.0
         scan = self.vision.scan_augments_only()
+        self._scan_frame_id += 1
+        shop_scan = {"slots": []}
+        scan_vp = scan.get("viewport", vp)
+        if self.target_comp_slug and VisionEngine._is_valid_game_viewport(scan_vp):
+            try:
+                client_bgr, shop_vp, roi_origin = self.vision.grab_shop_frame()
+                if VisionEngine._is_valid_game_viewport(shop_vp):
+                    shop_scan = self.vision.detect_shop_units_from_image(
+                        client_bgr,
+                        viewport=shop_vp,
+                        roi_origin=roi_origin,
+                    )
+            except Exception as exc:
+                self.status_message.emit(f"商店识别异常: {exc}")
+                shop_scan = {"slots": []}
 
         aug_res = scan.get("augments_result") or {}
+        aug_res["shop_slots"] = list(shop_scan.get("slots") or [])
         owned_items: list[str] = []
         is_aug_screen = bool(aug_res.get("is_augment_screen", False))
-        offered_augs: list[str | None] = (
-            [a.matched_id for a in aug_res.get("augments", [])]
+        offered_augs: list[str] = (
+            [
+                augment.matched_id
+                for augment in aug_res.get("augments", [])
+                if augment.matched_id
+            ]
             if is_aug_screen
             else []
         )
@@ -490,12 +574,15 @@ class VisionWorker(QThread):
         rec["is_preview"] = False
         rec["is_augment_screen"] = is_aug_screen
         rec["owned_components"] = owned_items
+        rec["shop_slots"] = list(aug_res.get("shop_slots") or [])
         rec["scan_ms"] = scan_ms
+        rec["scan_frame_id"] = self._scan_frame_id
         self.recommendation_updated.emit(rec)
         return owned_items, is_aug_screen, scan_ms
 
     def run(self) -> None:
         while self._running:
+            poll_interval = 2.5
             try:
                 vp = self.vision.get_game_viewport()
                 self.viewport_updated.emit(vp)
@@ -543,7 +630,7 @@ class VisionWorker(QThread):
                             self.recommendation_updated.emit(self.build_preview_payload(include_augments=False))
             except Exception as exc:
                 self.status_message.emit(f"扫描异常: {exc}")
-                # 视觉识别异常不能清空右侧 Top 2；立即回退到本地推荐。
+                # 视觉识别异常不能清空右侧 Top 3；立即回退到本地推荐。
                 try:
                     self.recommendation_updated.emit(
                         self.build_preview_payload(include_augments=False)
@@ -764,6 +851,57 @@ class AugmentHighlightOverlay(QWidget):
         self.move(bx, by)
 
 
+class ShopTargetOverlay(AugmentHighlightOverlay):
+    """商店目标英雄卡槽的轻巧穿透金绿高亮框。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._border_color = ""
+        self._shop_glow = QGraphicsDropShadowEffect(self.frame)
+        self._shop_glow.setBlurRadius(20.0)
+        self._shop_glow.setOffset(0.0, 0.0)
+        self.frame.setGraphicsEffect(self._shop_glow)
+
+    def show_at_slot(
+        self,
+        slot_index: int,
+        viewport: GameViewport | None,
+        dpr: float = 1.0,
+        border_color: str = THEME.green,
+    ) -> None:
+        if viewport is None:
+            self.hide()
+            return
+        card_x_ratios = (0.298, 0.404, 0.510, 0.616, 0.722)
+        dpr = max(1.0, dpr)
+        physical_width = max(90, int(round(viewport.viewport_w * 0.106)))
+        physical_height = max(110, int(round(viewport.client_h * 0.135)))
+        width = max(1, int(round(physical_width / dpr)))
+        height = max(1, int(round(physical_height / dpr)))
+        card_cx = viewport.left_anchor + viewport.viewport_w * card_x_ratios[slot_index]
+        card_y = viewport.client_y + viewport.client_h * 0.825
+        bx = int(round(card_cx / dpr - width / 2.0))
+        by = int(round(card_y / dpr))
+        self.setFixedSize(width, height)
+        self.frame.setFixedSize(width, height)
+        self._set_border_color(border_color)
+        self.move(bx, by)
+        self.show()
+        self.raise_()
+
+    def _set_border_color(self, color: str) -> None:
+        if color == self._border_color:
+            return
+        self._border_color = color
+        self.frame.setStyleSheet(
+            f"background-color: rgba(0,0,0,0); border: 2px solid {color}; "
+            "border-radius: 10px;"
+        )
+        glow_color = QColor(color)
+        glow_color.setAlpha(230)
+        self._shop_glow.setColor(glow_color)
+
+
 # ---------------------------------------------------------------------------
 # 主悬浮窗界面 (固定尺寸防闪烁 + 35% 半透明 + 阵容图鉴侧边抽屉)
 # ---------------------------------------------------------------------------
@@ -794,6 +932,8 @@ class TFTOverlayWindow(QWidget):
         self._selected_unit_ids: list[str] = []
         self.target_comp_slug: str | None = None
         self._detail_target_btn: QPushButton | None = None
+        self._detail_back_btn: QPushButton | None = None
+        self._detail_slug: str | None = None
         self._unit_buttons: dict[str, QPushButton] = {}
         self._cost_buttons: dict[int | None, QPushButton] = {}
 
@@ -818,7 +958,11 @@ class TFTOverlayWindow(QWidget):
             AugmentBadgeOverlay() for _ in range(3)
         ]
         self._augment_highlight = AugmentHighlightOverlay()
+        self._shop_target_overlays: list[ShopTargetOverlay] = [
+            ShopTargetOverlay() for _ in range(5)
+        ]
         self._augment_active_streak = 0
+        self._last_augment_frame_id: int | None = None
 
         self._setup_window_flags()
         self._build_ui()
@@ -945,6 +1089,19 @@ class TFTOverlayWindow(QWidget):
         self.btn_compendium.setText(labels["compendium"])
         self.comps_header.setText(labels["top3"])
         self.target_comp_clear_btn.setText(labels["clear"])
+        if self._detail_back_btn is not None:
+            self._detail_back_btn.setText(labels["back"])
+        if self._detail_target_btn is not None:
+            self._detail_target_btn.setText(
+                labels["current_target"]
+                if self._detail_slug == self.target_comp_slug
+                else labels["set_target"]
+            )
+        if (
+            self._last_viewport is None
+            or not self._last_viewport.is_game_window
+        ):
+            self.status_badge.setText(labels["no_game_preview"])
         self._refresh_target_comp_bar()
         if self._last_payload:
             self._render_payload(self._last_payload)
@@ -974,7 +1131,7 @@ class TFTOverlayWindow(QWidget):
         status_row = QHBoxLayout()
         status_row.setSpacing(6)
 
-        self.status_badge = QLabel("● 未检测到游戏")
+        self.status_badge = QLabel(I18N[self.language]["no_game_preview"])
         self.status_badge.setObjectName("StatusBadge")
         self.status_badge.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         status_row.addWidget(self.status_badge, 1)
@@ -1008,7 +1165,9 @@ class TFTOverlayWindow(QWidget):
 
         self.btn_compendium = QPushButton("阵容图鉴")
         self.btn_compendium.setObjectName("DrawerBtn")
-        self.btn_compendium.setToolTip("展开/收起【阵容图鉴与棋子筛选】面板")
+        self.btn_compendium.setToolTip(
+            "展开/收起【阵容图鉴与棋子筛选】面板 (Ctrl+Shift+G)"
+        )
         self.btn_compendium.clicked.connect(self.toggle_compendium_drawer)
         action_row.addWidget(self.btn_compendium)
 
@@ -1420,7 +1579,7 @@ class TFTOverlayWindow(QWidget):
                 self.status_badge.setText(f"{prefix} {vp.client_w}×{vp.client_h}{suffix}")
                 self._set_status_color("#FFD859" if vp.match_tier == 3 else "#6EF29A")
             else:
-                self.status_badge.setText("● 未检测到游戏 · 预览")
+                self.status_badge.setText(I18N[self.language]["no_game_preview"])
                 self._set_status_color("#FFC46B")
         self._reposition_to_viewport(vp)
 
@@ -1515,7 +1674,7 @@ class TFTOverlayWindow(QWidget):
                 carry_row.addStretch(1)
                 card_lay.addLayout(carry_row)
 
-            pos_btn = QPushButton("4×7站位 ▸")
+            pos_btn = QPushButton(I18N[self.language]["board"])
             pos_btn.setObjectName("MiniBtn")
             pos_btn.clicked.connect(lambda _chk, sl=comp["slug"]: self._open_comp_from_hud(sl))
             card_lay.addWidget(pos_btn)
@@ -1524,6 +1683,7 @@ class TFTOverlayWindow(QWidget):
 
         self._refresh_text_shadows()
         self._update_floating_augment_badges(payload)
+        self._show_shop_target_highlights(payload)
 
     def _hide_floating_augment_badges(self) -> None:
         for badge in self._aug_floating_badges:
@@ -1532,20 +1692,31 @@ class TFTOverlayWindow(QWidget):
         if self._augment_highlight.isVisible():
             self._augment_highlight.hide()
 
-    def _update_floating_augment_badges(self, payload: dict[str, Any]) -> None:
+    def _update_floating_augment_badges(
+        self,
+        payload: dict[str, Any],
+    ) -> None:
         vp = self._last_viewport or self.vision.get_game_viewport()
         if not VisionEngine._is_valid_game_viewport(vp):
             self._augment_active_streak = 0
+            self._last_augment_frame_id = None
             self._hide_floating_augment_badges()
+            self._hide_shop_target_highlights()
             return
         is_aug_screen = bool(payload.get("is_augment_screen", False))
         aug_recs: list[dict[str, Any]] = list(payload.get("augment_recommendations") or [])
-        self._augment_active_streak = (
-            self._augment_active_streak + 1 if is_aug_screen else 0
+        frame_id = payload.get("scan_frame_id")
+        self._augment_active_streak, self._last_augment_frame_id = (
+            _advance_augment_confirmation(
+                self._augment_active_streak,
+                self._last_augment_frame_id,
+                is_aug_screen,
+                frame_id if isinstance(frame_id, int) else None,
+            )
         )
         if (
             not self.isVisible()
-            or self._augment_active_streak < 2
+            or self._augment_active_streak < 3
             or not aug_recs
         ):
             self._hide_floating_augment_badges()
@@ -1639,6 +1810,7 @@ class TFTOverlayWindow(QWidget):
         )
         rec["is_preview"] = bool(prev.get("is_preview", False))
         rec["is_augment_screen"] = bool(prev.get("is_augment_screen", False))
+        rec["scan_frame_id"] = prev.get("scan_frame_id")
         rec["owned_components"] = owned_items
         self._on_recommendation_updated(rec)
 
@@ -1662,6 +1834,9 @@ class TFTOverlayWindow(QWidget):
             self._clear_layout(self.units_grid)
             self._clear_layout(self.comp_list_layout)
             self._clear_layout(self.comp_detail_layout)
+            self._detail_back_btn = None
+            self._detail_target_btn = None
+            self._detail_slug = None
             trim_working_set()
         if self._last_viewport:
             self._reposition_to_viewport(self._last_viewport, force_apply=True)
@@ -1685,8 +1860,57 @@ class TFTOverlayWindow(QWidget):
         self._refresh_target_comp_bar()
         self._refresh_drawer_comps()
         if self._detail_target_btn is not None:
-            self._detail_target_btn.setText(I18N[self.language]["current_target"])
+            self._detail_target_btn.setText(
+                I18N[self.language]["current_target"]
+                if self._detail_slug == self.target_comp_slug
+                else I18N[self.language]["set_target"]
+            )
         self._recompute_target_comp()
+
+    def _show_shop_target_highlights(self, payload: dict[str, Any]) -> None:
+        """商店目标英雄按需高亮；当前未配置则全部隐藏。"""
+        if (
+            not self.target_comp_slug
+            or not self._last_viewport
+            or not VisionEngine._is_valid_game_viewport(self._last_viewport)
+        ):
+            self._hide_shop_target_highlights()
+            return
+        slots = list(payload.get("shop_slots") or [])
+        target_ids = {
+            str(uid)
+            for uid in (
+                next(
+                    (
+                        c
+                        for c in self.recommender.compositions
+                        if c.get("slug") == self.target_comp_slug
+                    ),
+                    {},
+                ).get("units")
+                or []
+            )
+        }
+        slot_colors = _shop_slot_highlight_colors(
+            slots,
+            target_ids,
+            self.worker.core_carry_ids,
+        )
+        viewport = self._last_viewport
+        cx = viewport.client_x + viewport.client_w // 2
+        cy = viewport.client_y + viewport.client_h // 2
+        screen = self._find_screen_for_physical_point(cx, cy)
+        dpr = (screen.devicePixelRatio() if screen else 1.0) or 1.0
+        for idx, overlay in enumerate(self._shop_target_overlays):
+            color = slot_colors.get(idx)
+            if color:
+                overlay.show_at_slot(idx, viewport, dpr, color)
+            else:
+                overlay.hide()
+
+    def _hide_shop_target_highlights(self) -> None:
+        for overlay in self._shop_target_overlays:
+            overlay.hide()
 
     def _clear_target_comp(self) -> None:
         self.target_comp_slug = None
@@ -1696,6 +1920,7 @@ class TFTOverlayWindow(QWidget):
         if self._detail_target_btn is not None:
             self._detail_target_btn.setText(I18N[self.language]["set_target"])
         self._recompute_target_comp()
+        self._hide_shop_target_highlights()
 
     def _refresh_target_comp_bar(self) -> None:
         if not self.target_comp_slug:
@@ -1832,7 +2057,7 @@ class TFTOverlayWindow(QWidget):
                 units_row.addWidget(ic)
             units_row.addStretch(1)
 
-            detail_btn = QPushButton("攻略 ▸")
+            detail_btn = QPushButton(I18N[self.language]["guide"])
             detail_btn.setObjectName("MiniBtn")
             detail_btn.clicked.connect(lambda _chk, sl=comp["slug"]: self._open_comp_detail(sl))
             units_row.addWidget(detail_btn)
@@ -1848,7 +2073,10 @@ class TFTOverlayWindow(QWidget):
         if not guide:
             return
 
+        self._detail_back_btn = None
+        self._detail_target_btn = None
         self._clear_layout(self.comp_detail_layout)
+        self._detail_slug = slug
         s = self._ui_scale
         base_fs = max(10, min(16, int(round(7.0 + 4.5 * s))))
         small_fs = max(9, base_fs - 1)
@@ -1858,9 +2086,10 @@ class TFTOverlayWindow(QWidget):
 
         # 返回按钮 + 标题
         nav = QHBoxLayout()
-        back_btn = QPushButton("◂ 返回列表")
+        back_btn = QPushButton(I18N[self.language]["back"])
         back_btn.setObjectName("MiniBtn")
         back_btn.clicked.connect(lambda: self.drawer_stack.setCurrentIndex(0))
+        self._detail_back_btn = back_btn
         nav.addWidget(back_btn)
 
         avp = guide.get("avp")
@@ -2183,11 +2412,13 @@ class TFTOverlayWindow(QWidget):
         if self.isVisible():
             self.hide()
             self._hide_floating_augment_badges()
+            self._hide_shop_target_highlights()
         else:
             self.show()
             self._apply_win32_click_through(self._click_through)
             if self._last_payload:
                 self._update_floating_augment_badges(self._last_payload)
+                self._show_shop_target_highlights(self._last_payload)
 
     def toggle_click_through(self) -> None:
         self._click_through = not self._click_through
@@ -2330,6 +2561,8 @@ class TFTOverlayWindow(QWidget):
         for badge in self._aug_floating_badges:
             badge.close()
         self._augment_highlight.close()
+        for overlay in self._shop_target_overlays:
+            overlay.close()
         if self._auto_sync_timer.isActive():
             self._auto_sync_timer.stop()
         self.worker.stop()
@@ -2344,14 +2577,22 @@ class TFTOverlayWindow(QWidget):
 # 全局热键注册、UAC 自动提权与托盘入口
 # ---------------------------------------------------------------------------
 
-def register_global_hotkeys() -> tuple[bool, bool, bool]:
+def register_global_hotkeys() -> tuple[bool, bool, bool, bool]:
     if sys.platform != "win32":
-        return False, False, False
+        return False, False, False, False
     user32 = ctypes.windll.user32
     ok_f8 = bool(user32.RegisterHotKey(None, HOTKEY_ID_TOGGLE_VISIBLE, 0, VK_F8))
     ok_f9 = bool(user32.RegisterHotKey(None, HOTKEY_ID_TOGGLE_LOCK, 0, VK_F9))
     ok_f10 = bool(user32.RegisterHotKey(None, HOTKEY_ID_RESET_POS, 0, VK_F10))
-    return ok_f8, ok_f9, ok_f10
+    ok_compendium = bool(
+        user32.RegisterHotKey(
+            None,
+            HOTKEY_ID_TOGGLE_COMPENDIUM,
+            MOD_CONTROL | MOD_SHIFT,
+            VK_G,
+        )
+    )
+    return ok_f8, ok_f9, ok_f10, ok_compendium
 
 
 def unregister_global_hotkeys() -> None:
@@ -2361,12 +2602,15 @@ def unregister_global_hotkeys() -> None:
     user32.UnregisterHotKey(None, HOTKEY_ID_TOGGLE_VISIBLE)
     user32.UnregisterHotKey(None, HOTKEY_ID_TOGGLE_LOCK)
     user32.UnregisterHotKey(None, HOTKEY_ID_RESET_POS)
+    user32.UnregisterHotKey(None, HOTKEY_ID_TOGGLE_COMPENDIUM)
 
 
 def setup_tray_icon(app: QApplication, overlay: TFTOverlayWindow) -> QSystemTrayIcon:
     tray = QSystemTrayIcon(app)
     tray.setIcon(QIcon(str(APP_ICON_PATH)))
-    tray.setToolTip("云顶之弈 HUD 辅助悬浮窗 (F8显隐 / F9穿透解锁 / F10归位)")
+    tray.setToolTip(
+        "云顶之弈 HUD (F8显隐 / F9穿透 / F10归位 / Ctrl+Shift+G图鉴)"
+    )
 
     menu = QMenu()
     act_toggle_vis = QAction("显示 / 隐藏 (F8)", menu)
@@ -2377,7 +2621,7 @@ def setup_tray_icon(app: QApplication, overlay: TFTOverlayWindow) -> QSystemTray
     act_toggle_lock.triggered.connect(overlay.toggle_click_through)
     menu.addAction(act_toggle_lock)
 
-    act_drawer = QAction("展开 / 收起阵容图鉴", menu)
+    act_drawer = QAction("展开 / 收起阵容图鉴 (Ctrl+Shift+G)", menu)
     act_drawer.triggered.connect(overlay.toggle_compendium_drawer)
     menu.addAction(act_drawer)
 
@@ -2470,14 +2714,19 @@ def main() -> None:
         scan_interval=args.interval,
     )
 
-    ok_f8, ok_f9, ok_f10 = register_global_hotkeys()
-    if not ok_f8 or not ok_f9 or not ok_f10:
-        print(f"[WARN] 部分全局热键注册失败 (F8={ok_f8}, F9={ok_f9}, F10={ok_f10})，可使用托盘菜单操作。")
+    ok_f8, ok_f9, ok_f10, ok_compendium = register_global_hotkeys()
+    if not ok_f8 or not ok_f9 or not ok_f10 or not ok_compendium:
+        print(
+            "[WARN] 部分全局热键注册失败 "
+            f"(F8={ok_f8}, F9={ok_f9}, F10={ok_f10}, "
+            f"Ctrl+Shift+G={ok_compendium})，可使用托盘菜单操作。"
+        )
 
     hotkey_filter = Win32HotkeyFilter(
         on_f8=overlay.toggle_visibility,
         on_f9=overlay.toggle_click_through,
         on_f10=overlay.reset_position,
+        on_compendium=overlay.toggle_compendium_drawer,
     )
     app.installNativeEventFilter(hotkey_filter)
 

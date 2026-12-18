@@ -877,6 +877,27 @@ class RecommenderEngine:
             "cost": int(cost) if isinstance(cost, int) else 1,
         }
 
+    def get_core_unit_ids(self, slug: str) -> list[str]:
+        """Return configured item carriers, or the two highest-cost units as fallback."""
+        comp = next((entry for entry in self.compositions if entry.get("slug") == slug), None)
+        if not comp:
+            return []
+
+        configured_ids = list(dict.fromkeys(
+            str(entry.get("unit_id"))
+            for entry in (comp.get("carries_items") or [])
+            if isinstance(entry, dict) and entry.get("unit_id")
+        ))
+        if configured_ids:
+            return configured_ids
+
+        units = list(dict.fromkeys(str(unit_id) for unit_id in (comp.get("units") or []) if unit_id))
+        units.sort(
+            key=lambda unit_id: int(self.get_unit_info(unit_id).get("cost") or 1),
+            reverse=True,
+        )
+        return units[:2]
+
     def get_active_units(self, cost_filter: int | None = None) -> list[dict[str, Any]]:
         """获取本赛季可上场弈子清单（支持按 1~5 费筛选，用于阵容图鉴筛选器）。"""
         if self.active_units_map:

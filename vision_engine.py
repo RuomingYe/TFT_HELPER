@@ -4,8 +4,8 @@
 功能：
 1. Windows 高 DPI 感知与国服/外服全模式客户区精准吸附：
    - 入口处启用 Per-Monitor DPI Aware (SetProcessDpiAwareness(2))，确保 125%/150% 缩放下坐标 1:1 对齐。
-   - 自动吸附国服及外服游戏窗口（依次匹配 "League of Legends (TM) Client"、"英雄联盟"、"League of Legends"
-     以及 Win32 窗口类名 "RiotWindowClass"），通过 GetClientRect + ClientToScreen 提取纯画面区域，
+   - 仅吸附 League of Legends.exe 或 RiotWindowClass 对局窗口，排除 LeagueClient 大厅，
+     通过 GetClientRect + ClientToScreen 提取纯画面区域，
      彻底剔除标题栏与边框，完美兼容全屏、无边框及任意尺寸小窗口（1280x720、800x450 等）。
 2. 每帧动态分辨率与 16:9 中心锚点计算：
    - 每次截屏实时读取 (client_w, client_h)，计算 scale = client_h / 1080.0，
@@ -28,9 +28,11 @@ from dataclasses import dataclass, field
 import json
 import inspect
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -53,7 +55,6 @@ MIN_GAME_CLIENT_W = 800
 MIN_GAME_CLIENT_H = 450
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_BROWSER_CLASSES = {"Chrome_WidgetWin_1", "MozillaWindowClass", "ApplicationFrameWindow"}
 _SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "DV2ControlHost"}
 DEFAULT_WINDOW_DEBUG_LOG = BASE_DIR / "data" / "window_debug.log"
 
@@ -325,12 +326,21 @@ def _read_window_info(
     }
 
 
+def _process_executable_name(executable: str) -> str:
+    return str(executable or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _is_lobby_client_process(executable: str) -> bool:
+    return _process_executable_name(executable).startswith("leagueclient")
+
+
+def _is_match_game_process(executable: str) -> bool:
+    return _process_executable_name(executable) == "league of legends.exe"
+
+
 def find_game_window() -> dict[str, Any] | None:
     """
-    多维度宽容匹配游戏对局窗口（按优先级顺序）：
-    - 优先级 1：进程名包含 League of Legends / LeagueClient / TFT (且 >= 800x450)
-    - 优先级 2：类名包含 RiotWindow / Riot 或标题包含 League / TFT / 云顶 / 英雄联盟 (且 >= 800x450)
-    - 优先级 3：前台活动窗口 (GetForegroundWindow) 非自身且接近全屏或 >= 1024x576
+    精确匹配对局进程或 RiotWindowClass；tier 3 仅作为非游戏桌面预览定位。
     """
     if sys.platform != "win32":
         return None
@@ -355,41 +365,21 @@ def find_game_window() -> dict[str, Any] | None:
             return True
 
         exe_low = info["exe"]
+        exe_name = _process_executable_name(exe_low)
         cls_low = info["class"].lower()
         title_low = info["title"].lower()
 
         if "tft_helper" in exe_low or "tft_helper" in title_low:
             return True
-
-        # 优先级 1：进程可执行文件名/路径匹配
-        p1_score = 0
-        if "league of legends" in exe_low:
-            p1_score = 300
-        elif "tft" in exe_low:
-            p1_score = 220
-        elif "leagueclient" in exe_low:
-            p1_score = 180
-
-        if p1_score > 0:
-            if "riotwindow" in cls_low:
-                p1_score += 50
-            tier1_cands.append((p1_score, info))
+        if _is_lobby_client_process(exe_name):
             return True
 
-        # 优先级 2：窗口类名或标题关键字匹配
-        p2_score = 0
-        if "riotwindow" in cls_low:
-            p2_score += 120
-        elif "riot" in cls_low:
-            p2_score += 100
+        if _is_match_game_process(exe_name):
+            tier1_cands.append((300, info))
+            return True
 
-        if info["class"] not in _BROWSER_CLASSES and any(
-            kw in title_low for kw in ("league", "tft", "云顶", "英雄联盟")
-        ):
-            p2_score += 80
-
-        if p2_score > 0:
-            tier2_cands.append((p2_score, info))
+        if cls_low == "riotwindowclass":
+            tier2_cands.append((120, info))
 
         return True
 
@@ -420,6 +410,8 @@ def find_game_window() -> dict[str, Any] | None:
         title_low = info["title"].lower()
         if "tft_helper" in exe_low or "tft_helper" in title_low:
             return False
+        if _is_lobby_client_process(exe_low):
+            return False
         near_full = info["w"] >= int(mon_w * 0.90) and info["h"] >= int(mon_h * 0.90)
         large_enough = info["w"] >= 1024 and info["h"] >= 576
         return near_full or large_enough
@@ -434,6 +426,8 @@ def find_game_window() -> dict[str, Any] | None:
     # 若当前前台恰好是自身（如点击按钮瞬间），检查 Z 序最靠前的全屏窗口
     for info in all_visible:
         if info["class"] in _SHELL_CLASSES or info["pid"] == self_pid:
+            continue
+        if _is_lobby_client_process(info["exe"]):
             continue
         if "tft_helper" in info["exe"] or "tft_helper" in info["title"].lower():
             continue
@@ -688,6 +682,7 @@ class VisionEngine:
         self._augment_templates: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         # 商店英雄头像模板: {unit_id: (core_bgr, coarse_core_bgr)}
         self._unit_templates: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._unit_template_lock = threading.RLock()
         self._trait_templates: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self.reload_assets()
 
@@ -696,7 +691,10 @@ class VisionEngine:
         self.meta_data = self._load_meta_stats(self.meta_path)
         self.augments_by_id = self.meta_data.get("augments", {}).get("by_id", {})
         self.components_meta = self.meta_data.get("items", {}).get("components", {})
-        self.active_units_meta = self.meta_data.get("champions", {}).get("active_units", {})
+        champions = self.meta_data.get("champions", {})
+        self.active_units_meta = champions.get("active_units", {})
+        self.tf_id_to_api = champions.get("tf_id_to_api", {})
+        self.api_to_tf_id = {api_id: tf_id for tf_id, api_id in self.tf_id_to_api.items()}
         self.traits_meta = self.meta_data.get("traits", {})
 
         self._augment_templates.clear()
@@ -759,8 +757,65 @@ class VisionEngine:
             )
             self._unit_templates[uid] = (core, coarse)
 
-        if not self._item_templates:
-            raise RuntimeError(f"未能从 {self.item_icons_dir} 加载到有效散件 PNG 模板。")
+        if not self._unit_templates:
+            return
+
+    def load_target_unit_templates(self, unit_ids: list[str]) -> None:
+        """仅按需加载目标阵容英雄的 32×32 单通道灰度头像模板。"""
+        templates: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        icon_paths = {
+            self._normalize_unit_icon_key(path.stem): path
+            for path in self.unit_icons_dir.glob("*.png")
+        }
+        seen: set[str] = set()
+        for uid in unit_ids:
+            uid = str(uid)
+            if uid in seen:
+                continue
+            seen.add(uid)
+            path = self.unit_icons_dir / f"{uid}.png"
+            if not path.exists():
+                candidates = [uid]
+                api_id = self.tf_id_to_api.get(uid)
+                tf_id = self.api_to_tf_id.get(uid)
+                if api_id:
+                    candidates.append(str(api_id))
+                if tf_id:
+                    candidates.append(str(tf_id))
+                path = next(
+                    (
+                        icon_paths[key]
+                        for key in map(self._normalize_unit_icon_key, candidates)
+                        if key in icon_paths
+                    ),
+                    path,
+                )
+            if not path.exists():
+                continue
+            img = imread_unicode(path, cv2.IMREAD_UNCHANGED)
+            if img is None:
+                continue
+            if img.ndim == 3 and img.shape[2] == 4:
+                alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+                bgr = (img[:, :, :3].astype(np.float32) * alpha).astype(np.uint8)
+            else:
+                bgr = img[:, :, :3] if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            core = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
+            coarse = cv2.resize(core, (20, 20), interpolation=cv2.INTER_AREA)
+            templates[uid] = (core, coarse)
+        with self._unit_template_lock:
+            self._unit_templates = templates
+
+    def clear_target_unit_templates(self) -> None:
+        with self._unit_template_lock:
+            self._unit_templates.clear()
+
+    @staticmethod
+    def _normalize_unit_icon_key(unit_id: str) -> str:
+        value = re.sub(r"^(?:DA_|TFT\d+_)", "", str(unit_id), flags=re.IGNORECASE)
+        value = re.sub(r"\d+$", "", value)
+        return re.sub(r"[^a-z0-9]", "", value.lower())
 
     def _load_trait_templates(self) -> None:
         if not self.trait_icons_dir.exists():
@@ -814,16 +869,17 @@ class VisionEngine:
         if win is not None:
             cx, cy, cw, ch = win["rect"]
             exe_name = Path(win["exe"]).name if win.get("exe") else ""
+            match_tier = int(win.get("tier", 0))
             return GameViewport.from_client_rect(
                 cx,
                 cy,
                 cw,
                 ch,
-                is_game_window=True,
+                is_game_window=match_tier in (1, 2),
                 matched_title=win.get("title", ""),
                 matched_class=win.get("class", ""),
                 matched_exe=exe_name,
-                match_tier=int(win.get("tier", 0)),
+                match_tier=match_tier,
             )
 
         try:
@@ -861,6 +917,28 @@ class VisionEngine:
             raw = sct.grab(region)
             bgr = cv2.cvtColor(np.array(raw), cv2.COLOR_BGRA2BGR)
         return bgr, viewport
+
+    def grab_shop_frame(
+        self,
+    ) -> tuple[np.ndarray, GameViewport, tuple[int, int]]:
+        """只捕获商店区域，返回图像、视口与图像在客户区中的原点。"""
+        try:
+            import mss
+        except ImportError as exc:
+            raise ImportError("未安装 mss，请先执行 `pip install -r requirements.txt`。") from exc
+
+        viewport = self.get_game_viewport()
+        rx1, ry1, rx2, ry2 = self.regions.shop_roi.to_local_pixels(viewport)
+        region = {
+            "left": viewport.client_x + rx1,
+            "top": viewport.client_y + ry1,
+            "width": max(1, rx2 - rx1),
+            "height": max(1, ry2 - ry1),
+        }
+        with mss.mss() as sct:
+            raw = sct.grab(region)
+            bgr = cv2.cvtColor(np.array(raw), cv2.COLOR_BGRA2BGR)
+        return bgr, viewport, (rx1, ry1)
 
     # -----------------------------------------------------------------------
     # 模式一：海克斯选秀图标识别 (纯 OpenCV 两阶段圆形模板匹配)
@@ -1130,16 +1208,25 @@ class VisionEngine:
         client_bgr: np.ndarray,
         viewport: GameViewport | None = None,
         min_confidence: float = 0.52,
+        roi_origin: tuple[int, int] = (0, 0),
     ) -> dict[str, Any]:
-        """识别屏幕底部商店 5 个卡槽中的英雄头像，返回匹配到的英雄 ID 列表。"""
+        """识别商店五个头像；支持接收仅包含商店区域的图像以降低截图开销。"""
         h, w = client_bgr.shape[:2]
         vp = viewport or GameViewport.from_client_rect(0, 0, w, h, is_game_window=False)
         rx1, ry1, rx2, ry2 = self.regions.shop_roi.to_local_pixels(vp)
 
-        if not self._unit_templates or rx2 <= rx1 + 10 or ry2 <= ry1 + 10:
+        with self._unit_template_lock:
+            unit_templates = dict(self._unit_templates)
+        if not unit_templates or rx2 <= rx1 + 10 or ry2 <= ry1 + 10:
             return {"roi_pixels": (rx1, ry1, rx2, ry2), "slots": [], "unit_list": []}
 
-        shop_crop = client_bgr[ry1:ry2, rx1:rx2]
+        origin_x, origin_y = roi_origin
+        crop_x1 = max(0, rx1 - origin_x)
+        crop_y1 = max(0, ry1 - origin_y)
+        crop_x2 = min(w, rx2 - origin_x)
+        crop_y2 = min(h, ry2 - origin_y)
+        shop_crop = client_bgr[crop_y1:crop_y2, crop_x1:crop_x2]
+        shop_origin_x = origin_x + crop_x1
         sh, sw = shop_crop.shape[:2]
         slot_w = vp.viewport_w * 0.106
         expected_core_px = max(14.0, 74.0 * vp.scale)
@@ -1150,9 +1237,9 @@ class VisionEngine:
 
         card_x_ratios = (0.298, 0.404, 0.510, 0.616, 0.722)
         for idx, ratio in enumerate(card_x_ratios):
-            card_cx = vp.left_anchor + ratio * vp.viewport_w
-            sx1 = max(0, int(round(card_cx - slot_w / 2 - rx1)))
-            sx2 = min(sw, int(round(card_cx + slot_w / 2 - rx1)))
+            card_cx = vp.local_left_anchor + ratio * vp.viewport_w
+            sx1 = max(0, int(round(card_cx - slot_w / 2 - shop_origin_x)))
+            sx2 = min(sw, int(round(card_cx + slot_w / 2 - shop_origin_x)))
             slot_bgr = shop_crop[:, sx1:sx2]
             ch, cw = slot_bgr.shape[:2]
             if ch < 16 or cw < 16:
@@ -1176,7 +1263,7 @@ class VisionEngine:
             )
 
             coarse_scores: list[tuple[float, str]] = []
-            for uid, (_, c_bgr) in self._unit_templates.items():
+            for uid, (_, c_bgr) in unit_templates.items():
                 sc, _ = self._match_template(coarse_slot, c_bgr)
                 coarse_scores.append((sc, uid))
             coarse_scores.sort(key=lambda x: x[0], reverse=True)
@@ -1184,7 +1271,7 @@ class VisionEngine:
             best_uid: str | None = None
             best_score = 0.0
             for _, uid in coarse_scores[:8]:
-                core_bgr, _ = self._unit_templates[uid]
+                core_bgr, _ = unit_templates[uid]
                 th_o, tw_o = core_bgr.shape[:2]
                 for mult in (0.80, 0.95, 1.10):
                     t_px = max(12, int(round(expected_core_px * mult)))
@@ -1303,20 +1390,16 @@ class VisionEngine:
         """严格验证真实 League/TFT 对局窗口，拒绝桌面、浏览器与文件资源管理器。"""
         if not vp.is_game_window or vp.match_tier not in (1, 2):
             return False
-        exe = (vp.matched_exe or "").lower()
-        cls = (vp.matched_class or "").lower()
-        title = (vp.matched_title or "").lower()
+        if _is_lobby_client_process(vp.matched_exe):
+            return False
         return (
-            "league of legends" in exe
-            or "tft" in exe
-            or "riotwindow" in cls
-            or "riot" in cls
-            or any(k in title for k in ("league of legends", "tft", "云顶之弈", "英雄联盟"))
+            _is_match_game_process(vp.matched_exe)
+            or (vp.matched_class or "").strip().lower() == "riotwindowclass"
         )
 
     def scan_augments_only(
         self,
-        aug_threshold: float = 0.46,
+        aug_threshold: float = 0.58,
     ) -> dict[str, Any]:
         """动态轮廓捕捉中央三张海克斯卡片，按真实卡片区域识别图标与标题。"""
         try:
@@ -1336,11 +1419,34 @@ class VisionEngine:
                 "augments_result": {
                     "is_augment_screen": False,
                     "valid_count": 0,
+                    "title_match_count": 0,
                     "card_bboxes": [],
                     "augments": [],
                 },
                 "items_result": None,
             }
+
+        # 选海克斯弹窗必须同时压暗视口两角，单独抓取小 ROI 避免整屏复制。
+        corner_y1 = int(round(vp.client_h * 0.05))
+        corner_y2 = int(round(vp.client_h * 0.12))
+        left_x1 = int(round(vp.client_w * 0.05))
+        left_x2 = int(round(vp.client_w * 0.12))
+        right_x1 = int(round(vp.client_w * 0.88))
+        right_x2 = int(round(vp.client_w * 0.95))
+        corner_regions = (
+            {
+                "left": vp.client_x + left_x1,
+                "top": vp.client_y + corner_y1,
+                "width": max(1, left_x2 - left_x1),
+                "height": max(1, corner_y2 - corner_y1),
+            },
+            {
+                "left": vp.client_x + right_x1,
+                "top": vp.client_y + corner_y1,
+                "width": max(1, right_x2 - right_x1),
+                "height": max(1, corner_y2 - corner_y1),
+            },
+        )
 
         # 截取中央大区域，由轮廓动态定位三张卡片，不再依赖固定比例坐标。
         bx1 = max(0, int(round(vp.client_w * 0.15)))
@@ -1355,6 +1461,15 @@ class VisionEngine:
             "height": max(1, by2 - by1),
         }
         with mss.mss() as sct:
+            corner_means = []
+            for corner_region in corner_regions:
+                corner = cv2.cvtColor(
+                    np.array(sct.grab(corner_region)),
+                    cv2.COLOR_BGRA2GRAY,
+                )
+                corner_means.append(float(np.mean(corner)))
+            if max(corner_means) >= 65.0:
+                return self._inactive_augment_scan(vp, t0)
             raw = sct.grab(region)
             strip_bgr = cv2.cvtColor(np.array(raw), cv2.COLOR_BGRA2BGR)
 
@@ -1396,7 +1511,8 @@ class VisionEngine:
         names = list(name_to_id)
 
         matches: list[AugmentMatch] = []
-        valid_count = 0
+        ocr_valid_count = 0
+        ocr_has_text = any(str(text).strip() for lines in ocr_lines for text in lines)
         for idx, lines in enumerate(ocr_lines):
             aug_id: str | None = None
             conf = 0.0
@@ -1408,7 +1524,7 @@ class VisionEngine:
                         aug_id = name_to_id.get(str(name))
                         conf = score / 100.0
             if aug_id:
-                valid_count += 1
+                ocr_valid_count += 1
                 info = self.augments_by_id[aug_id]
                 matches.append(
                     AugmentMatch(
@@ -1440,24 +1556,28 @@ class VisionEngine:
                     )
                 )
 
-        # OCR 未安装或无结果时，平滑降级为纯 OpenCV 圆形核心图标匹配。
-        if valid_count < 2:
-            icon_matches = self._fallback_icon_matches_for_bboxes(
-                icon_crops,
-                icon_boxes,
-                card_bboxes,
-                vp.scale,
-            )
-            for idx, fallback in enumerate(icon_matches):
-                if fallback.matched_id:
-                    matches[idx] = fallback
-            valid_count = sum(1 for m in matches if m.matched_id)
+        # 图标核心匹配是硬门槛；OCR 仅补充标签，不能单独触发弹窗。
+        icon_matches = self._fallback_icon_matches_for_bboxes(
+            icon_crops,
+            icon_boxes,
+            card_bboxes,
+            vp.scale,
+            min_confidence=max(0.58, aug_threshold),
+        )
+        icon_valid_count = sum(1 for match in icon_matches if match.matched_id)
+        title_check_passed = not ocr_has_text or ocr_valid_count >= 2
+        for idx, icon_match in enumerate(icon_matches):
+            if icon_match.matched_id:
+                matches[idx] = icon_match
+            elif matches[idx].matched_id:
+                icon_matches[idx] = matches[idx]
 
         aug_res = {
-            "is_augment_screen": valid_count >= 2,
-            "valid_count": valid_count,
+            "is_augment_screen": icon_valid_count >= 2 and title_check_passed,
+            "valid_count": icon_valid_count,
+            "title_match_count": ocr_valid_count,
             "card_bboxes": card_bboxes,
-            "augments": matches,
+            "augments": icon_matches,
         }
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {
@@ -1467,6 +1587,24 @@ class VisionEngine:
             "is_game_window": vp.is_game_window,
             "elapsed_ms": elapsed_ms,
             "augments_result": aug_res,
+            "items_result": None,
+        }
+
+    @staticmethod
+    def _inactive_augment_scan(vp: GameViewport, started_at: float) -> dict[str, Any]:
+        return {
+            "viewport": vp,
+            "resolution": (vp.client_w, vp.client_h),
+            "scale": round(vp.scale, 4),
+            "is_game_window": vp.is_game_window,
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
+            "augments_result": {
+                "is_augment_screen": False,
+                "valid_count": 0,
+                "title_match_count": 0,
+                "card_bboxes": [],
+                "augments": [],
+            },
             "items_result": None,
         }
 
@@ -1738,6 +1876,7 @@ class VisionEngine:
         icon_boxes: list[tuple[int, int, int, int]],
         card_bboxes: list[tuple[int, int, int, int]],
         vp_scale: float,
+        min_confidence: float = 0.58,
     ) -> list[AugmentMatch]:
         """使用动态卡片上半部分图标进行 OpenCV 核心模板兜底。"""
         matches: list[AugmentMatch] = []
@@ -1747,7 +1886,7 @@ class VisionEngine:
                 crop,
                 (px1, py1),
                 vp_scale,
-                min_confidence=0.46,
+                min_confidence=min_confidence,
             )
             info = self.augments_by_id.get(aug_id or "", {})
             matches.append(
